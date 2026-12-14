@@ -10,6 +10,18 @@ Each review has its own checkout of a committed revision. Git access is used to 
 - For an isolated installation, set absolute paths in `ZED_REVIEW_DATA` and `ZED_REVIEW_PROFILE`. Use a separate profile for each library.
 - To remove the application, close it and delete only the app directory, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
 
+## Send a GitHub review
+
+Sign in with GitHub CLI using `gh auth login --hostname github.com`. Check the active account with `gh auth status`. Open the URL of an open pull request, for example `zed-review https://github.com/owner/project/pull/42`. You can reopen a GitHub review from 0.1.0 without losing its drafts. Saving, opening or importing a review never sends anything.
+
+- **Commenter** sends only the checked drafts and any general message. At least one is required. This leaves your approval status unchanged.
+- **Approuver** allows a decision with or without comments or a general message.
+- **Demander des modifications** requires a general message, even when you select inline comments. On your own pull requests you can only comment.
+
+Use the right side of a single diff hunk for an inline comment or a multi-line suggestion. If GitHub omits a patch or the selected range is outside the diff, the draft stays local. Use the general message for feedback about other lines. Zed Review checks the account and both revisions before sending. If the branch changes, open the URL again to review the new revision.
+
+Each selected draft is sent separately. The general message and decision go together in a final [GitHub review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request). A failed comment stops the remaining sends and the decision. A confirmed rejection lets you retry. If the outcome is unknown, check the pull request before taking further action. To edit a published general message, open the code actions on the first line of a source file.
+
 ## Import drafts
 
 Run `zed-review --import FILE.json` with a trusted export. This example creates a valid input using your current Git repository and its last two commits. Choose a repository with at least two commits.
@@ -44,7 +56,7 @@ Provide an absolute path and full Git object IDs. A comment requires a nonempty 
 | `"path": "src/main.rs", "start": 4, "end": 7` | Tracked source file, inclusive one-based lines in the head revision |
 | `"discussion": "1234abcd1234abcd1234abcd1234abcd1234abcd"` | Reply to an existing GitLab thread |
 
-The optional top-level `gitlab_url` is the canonical HTTPS URL of the matching merge request. Omitting it keeps the review local. Use `warning` for text the reviewer needs to see. Review files are limited to 16 MiB. The import merges new drafts and preserves local edits and publication receipts. Within a review the same original text at the same target is imported once. The import never publishes anything. Check the destination and selected drafts before sending. Use the first line's code actions for general comments and replies.
+For a remote review, provide one top-level field, either `github_url` for the canonical HTTPS URL of a GitHub.com pull request or `gitlab_url` for a GitLab merge request. The commits must match the remote review. GitLab thread IDs cannot be imported into a GitHub review. Omit both fields to keep the review local. Use `warning` for text the reviewer needs to see. Review files are limited to 16 MiB. The import merges new drafts and preserves local edits and publication receipts. Within a review the same original text at the same target is imported once. The import never publishes anything. Check the destination and selected drafts before sending. Use the first line's code actions for general comments and replies.
 
 ## Build from source
 
@@ -60,13 +72,14 @@ The editor and CLI are built separately. For a distributable build, generate dep
 
 ## Development
 
-The standalone Cargo workspace in `review-core` owns the library, import, editor dialogs and publication. Source adapters in `source.rs` prepare Git snapshots. Only sessions with a verified GitLab target expose publishing actions. The Zed integration renders diagnostics as native cards and routes gutter gestures to the embedded review server.
+The standalone Cargo workspace in `review-core` owns the library, import, editor dialogs and publication. Source adapters in `source.rs` prepare Git snapshots. The GitHub and GitLab adapters validate the remote destination and both revisions before publication. Local sessions expose no publishing actions. The Zed integration renders diagnostics as native cards and routes gutter gestures to the embedded review server.
 
 ```sh
 cargo test --locked --manifest-path review-core/Cargo.toml
 cargo build --locked --manifest-path review-core/Cargo.toml
 python3 review/tests/sources.py review-core/target/debug/review-cli
 python3 review/tests/smoke.py review-core/target/debug/review-cli
+python3 review/tests/github.py review-core/target/debug/review-cli
 ```
 
 The Python tests also accept the compiled `target/debug/zed` instead of the standalone harness. They use local Git repositories and simulated clients.

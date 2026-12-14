@@ -223,6 +223,7 @@ impl editor::DiagnosticRenderer for DiagnosticRenderer {
 
 #[derive(Clone)]
 struct ReviewActions {
+    github: bool,
     group_id: usize,
     arguments: Vec<serde_json::Value>,
     available: bool,
@@ -235,6 +236,7 @@ impl ReviewActions {
     fn from_diagnostic(diagnostic: &Diagnostic) -> Option<Self> {
         let data = diagnostic.data.as_ref()?;
         Some(Self {
+            github: data["provider"] == "GitHub",
             group_id: diagnostic.group_id,
             arguments: vec![
                 data.get("runId")?.as_str()?.into(),
@@ -298,14 +300,22 @@ impl ReviewActions {
                 row.child(action(
                     "zed-review.publish",
                     IconName::Send,
-                    "Publier immédiatement ce commentaire sur GitLab",
+                    if self.github {
+                        "Publier immédiatement ce commentaire sur GitHub"
+                    } else {
+                        "Publier immédiatement ce commentaire sur GitLab"
+                    },
                 ))
             })
             .when(self.published && self.modified, |row| {
                 row.child(action(
                     "zed-review.update",
                     IconName::Send,
-                    "Mettre à jour le commentaire sur GitLab",
+                    if self.github {
+                        "Mettre à jour le commentaire sur GitHub"
+                    } else {
+                        "Mettre à jour le commentaire sur GitLab"
+                    },
                 ))
             })
     }

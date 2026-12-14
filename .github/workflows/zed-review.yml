@@ -35,6 +35,7 @@ jobs:
           cargo build --locked --manifest-path review-core/Cargo.toml --bin review-cli
           python3 review/tests/sources.py review-core/target/debug/review-cli
           python3 review/tests/smoke.py review-core/target/debug/review-cli
+          python3 review/tests/github.py review-core/target/debug/review-cli
 
   linux:
     needs: core
@@ -73,6 +74,7 @@ jobs:
         run: |
           python3 review/tests/sources.py target/debug/zed
           python3 review/tests/smoke.py target/debug/zed
+          python3 review/tests/github.py target/debug/zed
       - name: Verify the downloadable package and installer
         run: |
           cd target

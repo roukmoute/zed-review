@@ -7,11 +7,11 @@ Review code in the editor, keep your notes next to the lines they describe and f
 | Open a review from | What you can do | Requirements |
 | --- | --- | --- |
 | Local Git repository | Select two revisions, annotate code and export Markdown | Git |
-| GitHub.com pull request | Read the submitted revision, annotate it locally and export Markdown | Git access and authenticated `gh` |
+| GitHub.com pull request | Annotate, publish selected comments, update a published note, approve or request changes | Git access and authenticated `gh` |
 | GitLab merge request | Annotate, publish selected comments, update a published note, approve or request changes | Git access and authenticated `glab` for the host |
 | [JSON import](../review/README.md#import-drafts) | Bring in draft comments from another tool | A local repository containing both commits |
 
-GitHub reviews support local drafts and Markdown export. Publishing and review decisions are currently available on GitLab. Remote URLs open the code for review. Existing discussion history is not downloaded.
+Every review supports local drafts and Markdown export. Opening a remote review downloads the code without posting comments or importing discussion history.
 
 ## Get started
 
@@ -40,7 +40,12 @@ By default a local review compares HEAD with its first parent. An independent ch
 1. Hover over the left margin and click **+**, drag it across several lines, or select code and click **+** on the selection.
 2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** saves a local draft. Click the pencil on a card to edit it.
 3. Reopen the library and choose **Copier en Markdown** to copy the review. The command line also supports `--list`, `--open ID` and `--export ID`.
-4. On GitLab, **Publier sur GitLab** sends a single comment immediately. **Envoyer la revue…** lets you select drafts and add a decision. Nothing is selected by default. The final action sends the selection immediately. If a batch fails, previously sent comments remain published. A published card stays editable.
+4. **Publier sur GitHub** or **Publier sur GitLab** sends one comment immediately. Its card stays visible. To correct it, click the pencil and then **Mettre à jour**.
+5. For a group of comments or a decision, click **Envoyer la revue…**. Select the drafts you want to send and choose **Commenter**, **Approuver** or **Demander des modifications**. All drafts start unchecked. The final button sends your selection immediately.
+
+![GitHub review dialog with one selected draft and a request for changes](../review/github.png)
+
+On GitHub, include a general message when requesting changes. You can approve without a message. On your own pull requests, choose **Commenter**. Zed Review sends the selected comments one by one before submitting the decision. If a send fails, previously sent comments remain published.
 
 See the [review guide](../review/README.md) for data locations, import format, installation from source and tests.
 

@@ -7,6 +7,8 @@ import subprocess
 import sys
 import tempfile
 
+from smoke import server
+
 
 GITLAB = "https://gitlab.example/team/group/project/-/merge_requests/12"
 GITHUB = "https://github.com/team/project/pull/42"
@@ -126,6 +128,14 @@ def exercise(editor, home):
     assert (info["base"], info["head"]) == (target, head)
     assert len({local, merge_request, pull_request}) == 3
 
+    publishing = {"zed-review.publish", "zed-review.update", "zed-review.submit"}
+    for folder in (local, merge_request, pull_request):
+        with server(editor, folder, env) as (_, _, commands):
+            if folder == local:
+                assert publishing.isdisjoint(commands)
+            else:
+                assert publishing.issubset(commands)
+
     library = local.parent
     before = set(library.iterdir())
     (home / "gh.json").write_text(json.dumps(dict(github, number=99)))
@@ -144,4 +154,4 @@ def exercise(editor, home):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(sys.argv[1]).resolve(strict=True), Path(directory).resolve())
-    print("PASS: local Git, GitLab and GitHub sources, read-only remote access and stale refs")
+    print("PASS: local Git, GitLab and GitHub sources, read-only startup and stale refs")

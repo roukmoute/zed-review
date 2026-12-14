@@ -1,6 +1,6 @@
 //! Display-only views. The draft's original Markdown remains the only input
 //! to editing, saving and publication.
-use super::{Draft, Review, formatting, gitlab};
+use super::{Draft, Review, formatting};
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use std::ops::Range;
 pub(super) struct Change<'a> {
@@ -64,7 +64,7 @@ impl Draft {
         self.card.get_or_init(|| {
             let template = formatting::suggestions(&self.body)
                 .next()
-                .and_then(|_| gitlab::suggestion(review, self));
+                .and_then(|_| review.suggestion(self));
             let status = self.status(&review.link);
             let icon = match status {
                 "Brouillon" => "🟡",

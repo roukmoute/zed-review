@@ -21,8 +21,7 @@ const OPEN: &str = "zed-review.open";
 const PREVIEW: &str = "zed-review.preview";
 const EDIT: &str = "zed-review.edit";
 const MARKDOWN: &str = "zed-review.editMarkdown";
-const PUBLISH_LABEL: &str = "Publier sur GitLab";
-const UPDATE_LABEL: &str = "Mettre à jour sur GitLab";
+
 fn uri(path: &Path) -> String {
     Url::from_file_path(path)
         .expect("absolute checkout path")
@@ -101,7 +100,8 @@ impl Review {
             files.entry(file).or_default().push(json!({
                 "range":range(end,end,0), "source":"Zed Review", "severity":2,
                 "message":{"kind":"markdown","value": draft.card(self).markdown},
-                "data":{"runId": self.link.run_id, "draftId": draft.id, "available": self.available(draft),
+                "data":{"runId": self.link.run_id, "draftId": draft.id, "provider": self.provider,
+                    "available": self.available(draft),
                     "editable": self.editable(draft), "published": draft.published.is_some(), "modified": draft.modified()}
             }));
         }
@@ -154,11 +154,13 @@ impl Review {
                     );
                 }
                 // Filtered actions can be applied automatically on save.
-                if params["context"]["only"].is_null() {
+                if params["context"]["only"].is_null()
+                    && let Some(provider) = self.provider
+                {
                     if self.available(draft) {
-                        action(PUBLISH, PUBLISH_LABEL);
+                        action(PUBLISH, &provider.publication_label(false));
                     } else if draft.modified() {
-                        action(UPDATE, UPDATE_LABEL);
+                        action(UPDATE, &provider.publication_label(true));
                     }
                 }
                 if !editor {
@@ -166,7 +168,7 @@ impl Review {
                 }
             }
         }
-        if self.gitlab && line_count > 0 {
+        if self.provider.is_some() && line_count > 0 {
             let title = "Zed Review · Envoyer la revue…";
             actions.push(json!({"title":title,"kind":"quickfix",
                 "command":{"title":title,"command":SUBMIT,"arguments":[self.link.run_id]}}));
@@ -336,7 +338,10 @@ impl Server<'_> {
                 args == &json!([review.link.run_id]) || (self.native_gutter && args == &json!([])),
                 "La revue a changé."
             );
-            ensure!(review.gitlab, "Choisis une MR GitLab.");
+            ensure!(
+                review.provider.is_some(),
+                "Choisis une PR GitHub ou une MR GitLab."
+            );
             ensure!(
                 self.dialog.is_none() && self.choosing.is_none(),
                 "Termine d’abord l’action en cours."
@@ -659,7 +664,7 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
     let capabilities = if let Some(folder) = folder {
         let session = engine::load_review(folder)?;
         let mut commands = vec![OPEN, PREVIEW, EDIT, MARKDOWN, ADD];
-        if session.gitlab_url.is_some() {
+        if session.provider().is_some() {
             commands.extend([PUBLISH, UPDATE, SUBMIT]);
         }
         json!({"textDocumentSync":{"openClose":true,"change":1,"save":true},
@@ -721,7 +726,7 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
             },
             recv(published) -> result => {
                 server.publishing = None;
-                server.finished(result.context("Envoi interrompu. Vérifie la MR dans GitLab.").and_then(|r| r))?;
+                server.finished(result.context("Envoi interrompu. Vérifie la revue en ligne avant de réessayer.").and_then(|r| r))?;
             },
             recv(timer) -> _ => {
                 if server.publishing.is_none() && server.changed() {

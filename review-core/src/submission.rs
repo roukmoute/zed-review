@@ -1,5 +1,5 @@
 //! Only the final action sends the selection to the LSP for validation and publication.
-use super::{Decision, Review, batch};
+use super::{Decision, Review, batch, source::Provider};
 use crate::appearance::{
     self, ACCENT, ACTIVE_BG, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
 };
@@ -27,6 +27,7 @@ struct Item {
 
 #[derive(Serialize, Deserialize)]
 struct Content {
+    provider: Provider,
     url: String,
     head: String,
     drafts: Vec<Item>,
@@ -41,22 +42,33 @@ pub(super) struct Selection {
     pub(super) summary: String,
 }
 
+impl Decision {
+    pub(super) fn requires_summary(self, provider: Provider) -> bool {
+        provider == Provider::GitHub && self == Self::RequestChanges
+    }
+}
+
 pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -> Result<()> {
+    let provider = review
+        .provider
+        .context("Choisis une PR GitHub ou une MR GitLab.")?;
     let mut seen = HashSet::new();
     let content = Content {
+        provider,
         url: review.url.clone(),
         head: review.head.clone(),
         last_decision: review
             .link
             .receipts
             .get(&review.decision_key())
-            .map(|value| {
-                match value.as_deref() {
-                    Some("approve") => "Approbation envoyée depuis Zed.",
-                    Some("request_changes") => "Demande de modifications envoyée depuis Zed.",
-                    _ => "Décision non confirmée. Vérifie la MR dans GitLab.",
-                }
-                .into()
+            .map(|value| match value.as_deref() {
+                Some("approve") => "Approbation envoyée depuis Zed.".into(),
+                Some("request_changes") => "Demande de modifications envoyée depuis Zed.".into(),
+                _ => format!(
+                    "Décision non confirmée. Vérifie la {} sur {}.",
+                    provider.noun(),
+                    provider.name()
+                ),
             }),
         uncertain: review
             .drafts
@@ -152,18 +164,18 @@ struct Submission {
 
 impl Submission {
     fn heading(&mut self, ui: &mut Ui) {
+        let provider = self.content.provider;
         ui.horizontal(|ui| {
             appearance::title(ui, "Envoyer la revue", 20.);
             ui.separator();
             let url = &self.content.url;
-            let mr = url.rsplit('/').next().unwrap_or_default();
             ui.label(
-                RichText::new(format!("MR !{mr}"))
+                RichText::new(provider.label(url))
                     .font(semibold(14.))
                     .color(ACCENT),
             );
             ui.label(
-                RichText::new(&self.content.head[..8])
+                RichText::new(self.content.head.get(..8).unwrap_or(&self.content.head))
                     .monospace()
                     .color(MUTED),
             )
@@ -177,7 +189,10 @@ impl Submission {
         if self.content.uncertain {
             ui.colored_label(
                 AMBER,
-                "Certains envois restent incertains. Vérifie les commentaires dans GitLab.",
+                format!(
+                    "Certains envois restent incertains. Vérifie les commentaires sur {}.",
+                    provider.name()
+                ),
             );
         }
         ui.horizontal(|ui| {
@@ -211,7 +226,10 @@ impl Submission {
         });
         let help = match self.decision {
             Decision::Comment => "Publier les commentaires sans changer le statut de la revue.",
-            Decision::Approve => "Approuver cette version de la MR, avec ou sans commentaire.",
+            Decision::Approve => "Approuver cette version avec ou sans commentaire.",
+            Decision::RequestChanges if provider == Provider::GitHub => {
+                "GitHub exige un commentaire général pour demander des modifications."
+            }
             Decision::RequestChanges => {
                 "Demander des modifications sur GitLab avant de fusionner la MR."
             }
@@ -254,7 +272,7 @@ impl Submission {
     fn drafts(&mut self, ui: &mut Ui) {
         if self.content.drafts.is_empty() {
             ui.centered_and_justified(|ui| {
-                ui.colored_label(MUTED, "Aucun brouillon à publier. Tu peux ajouter un commentaire général ou donner ton avis sur la MR.");
+                ui.colored_label(MUTED, "Aucun brouillon à publier. Tu peux ajouter un commentaire général ou donner ton avis.");
             });
             return;
         }
@@ -295,9 +313,15 @@ impl Submission {
     }
 
     fn footer(&mut self, ui: &mut Ui) -> (bool, bool) {
+        let provider = self.content.provider;
+        let required = self.decision.requires_summary(provider);
         ui.horizontal(|ui| {
             appearance::title(ui, "Commentaire général", 14.);
-            ui.colored_label(MUTED, "Facultatif");
+            if required {
+                ui.colored_label(AMBER, "Obligatoire");
+            } else {
+                ui.colored_label(MUTED, "Facultatif");
+            }
         });
         Frame::new()
             .fill(SIDEBAR)
@@ -313,7 +337,14 @@ impl Submission {
                         ui.add(
                             egui::TextEdit::multiline(&mut self.summary)
                                 .frame(Frame::NONE)
-                                .hint_text("Écrire un message pour l’ensemble de la MR…")
+                                .hint_text(if required {
+                                    "Explique les modifications que tu demandes…".to_owned()
+                                } else {
+                                    format!(
+                                        "Écrire un message pour l’ensemble de la {}…",
+                                        provider.noun()
+                                    )
+                                })
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(3),
                         );
@@ -322,18 +353,20 @@ impl Submission {
         if !self.error.is_empty() {
             ui.colored_label(WARN, &self.error);
         }
+        let has_summary = !self.summary.trim().is_empty();
         let count = self
             .content
             .drafts
             .iter()
             .filter(|item| item.checked)
             .count()
-            + usize::from(!self.summary.trim().is_empty());
-        let valid = self.decision != Decision::Comment || count > 0;
+            + usize::from(has_summary);
+        let missing_summary = required && !has_summary;
+        let valid = !missing_summary && (self.decision != Decision::Comment || count > 0);
         let label = match self.decision {
-            Decision::Comment => "Envoyer les commentaires",
-            Decision::Approve => "Approuver la MR",
-            Decision::RequestChanges => "Demander des modifications",
+            Decision::Comment => "Envoyer les commentaires".to_owned(),
+            Decision::Approve => format!("Approuver la {}", provider.noun()),
+            Decision::RequestChanges => "Demander des modifications".to_owned(),
         };
         ui.horizontal(|ui| {
             let cancel = ui
@@ -341,13 +374,19 @@ impl Submission {
                 .clicked();
             let send = ui
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let send = appearance::primary(ui, label, valid);
-                    let help = if !valid {
+                    let send = appearance::primary(ui, &label, valid);
+                    let help = if missing_summary {
+                        "Explique ta demande dans le commentaire général.".to_owned()
+                    } else if !valid {
                         "Coche un brouillon ou écris un commentaire général.".to_owned()
                     } else if count == 0 {
-                        "Envoi immédiat sur GitLab · Décision seule".to_owned()
+                        format!("Envoi immédiat sur {} · Décision seule", provider.name())
                     } else {
-                        format!("Envoi immédiat sur GitLab · {}", batch::count(count))
+                        format!(
+                            "Envoi immédiat sur {} · {}",
+                            provider.name(),
+                            batch::count(count)
+                        )
                     };
                     ui.label(RichText::new(help).size(12.).color(MUTED));
                     send

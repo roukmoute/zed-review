@@ -8,44 +8,7 @@ use url::{Position, Url};
 
 const MAX_OFFSET: u32 = 100;
 
-pub(super) fn suggestion(review: &super::Review, draft: &super::Draft) -> Option<String> {
-    let Target::Inline { path, start, end } = draft.target.as_ref()? else {
-        return None;
-    };
-    let checkout = review.folder.join("checkout");
-    let git = |args: &[&str]| {
-        let output = crate::engine::git(&checkout)
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        output.status.success().then_some(output.stdout)
-    };
-    // Only quote tracked content from the exact revision under review.
-    let blob = git(&["cat-file", "blob", &format!("{}:{path}", review.head)])?;
-    let diff = git(&[
-        "--literal-pathspecs",
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--unified=3",
-        &review.base,
-        &review.head,
-        "--",
-        path,
-    ])
-    .unwrap_or_default();
-    suggestion_block(
-        std::str::from_utf8(&blob).ok()?,
-        &String::from_utf8_lossy(&diff),
-        *start,
-        *end,
-    )
-}
-
-fn suggestion_block(source: &str, diff: &str, start: u32, end: u32) -> Option<String> {
+pub(super) fn suggestion_block(source: &str, diff: &str, start: u32, end: u32) -> Option<String> {
     // GitLab allows up to 100 lines on each side of the discussion line.
     let first = start.max(end.saturating_sub(MAX_OFFSET));
     let last = end.min(start.saturating_add(MAX_OFFSET));
@@ -53,22 +16,8 @@ fn suggestion_block(source: &str, diff: &str, start: u32, end: u32) -> Option<St
         return None;
     }
     let line = anchor(diff, first, last).map_or(first, |(new, _)| new);
-    let count = (end - start + 1) as usize;
-    let lines: Vec<_> = source
-        .lines()
-        .skip(start as usize - 1)
-        .take(count)
-        .collect();
-    if lines.len() != count {
-        return None;
-    }
-    let code = lines.join("\n");
-    let fence = formatting::backticks(&code, 3);
-    Some(format!(
-        "{fence}suggestion:-{}+{}\n{code}\n{fence}",
-        line - start,
-        end - line
-    ))
+    let tag = format!("suggestion:-{}+{}", line - start, end - line);
+    formatting::suggestion_block(source, start, end, &tag)
 }
 
 pub(super) fn publish(

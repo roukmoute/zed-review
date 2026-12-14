@@ -331,6 +331,18 @@ pub(super) fn apply(
     start..end
 }
 
+pub(super) fn suggestion_block(source: &str, start: u32, end: u32, tag: &str) -> Option<String> {
+    let offset = start.checked_sub(1)? as usize;
+    let count = end.checked_sub(start)? as usize + 1;
+    let lines: Vec<_> = source.lines().skip(offset).take(count).collect();
+    if lines.len() != count {
+        return None;
+    }
+    let code = lines.join("\n");
+    let fence = backticks(&code, 3);
+    Some(format!("{fence}{tag}\n{code}\n{fence}"))
+}
+
 // Use the same Markdown parser as the preview. Quoted examples nested inside a
 // longer code fence should never select a GitLab discussion line.
 pub(super) fn suggestions(

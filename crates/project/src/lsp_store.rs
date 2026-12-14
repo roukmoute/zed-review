@@ -942,7 +942,7 @@ impl LocalLspStore {
                     }?
                 }
             };
-            // Zed Review uses the launcher's PATH and credentials for GitLab. Never
+            // Zed Review uses the launcher's PATH and credentials. Never
             // let the reviewed project replace the environment of the publisher.
             if zed_review::for_server(&adapter.name).is_some() {
                 return Ok(binary);

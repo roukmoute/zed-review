@@ -1,3 +1,4 @@
+use crate::source::{self, Provider};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +17,16 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    // Keep the 0.1.0 session key. GitHub reviews already stored the canonical
+    // PR as their source. A local checkout always has an absolute path.
+    pub(super) fn provider(&self) -> Option<Provider> {
+        if self.gitlab_url.is_some() {
+            return Some(Provider::GitLab);
+        }
+        let remote = source::Remote::github(&self.source).ok()?;
+        (remote.url.as_str() == self.source).then_some(Provider::GitHub)
+    }
+
     pub fn key(&self) -> Result<String> {
         let hash = Sha256::digest(serde_json::to_vec(self)?);
         Ok(format!("{hash:x}")[..32].to_owned())

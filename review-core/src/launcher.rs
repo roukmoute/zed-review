@@ -30,6 +30,7 @@ struct Import {
     base: String,
     head: String,
     gitlab_url: Option<String>,
+    github_url: Option<String>,
     #[serde(default)]
     warning: String,
     comments: Vec<Proposal>,
@@ -46,11 +47,16 @@ fn import(path: &Path) -> Result<PathBuf> {
         "Format de revue invalide."
     );
     for comment in &input.comments {
-        comment.target()?;
+        let target = comment.target()?;
+        ensure!(
+            input.github_url.is_none() || !matches!(target, crate::Target::Reply { .. }),
+            "Les réponses aux fils GitLab ne peuvent pas être envoyées sur GitHub."
+        );
     }
     let folder = source::import(
         &input.repository,
         input.gitlab_url.as_deref(),
+        input.github_url.as_deref(),
         &input.base,
         &input.head,
     )?;
@@ -164,7 +170,7 @@ fn first_file(review: &Review) -> Result<Option<OsString>> {
         path.push(format!(":{}", location.end));
         return Ok(Some(path));
     }
-    let revisions = if review.url.starts_with("https://github.com/") {
+    let revisions = if review.provider == Some(source::Provider::GitHub) {
         format!("{}...{}", review.base, review.head)
     } else {
         format!("{}..{}", review.base, review.head)

@@ -6,6 +6,7 @@ mod card;
 mod editor;
 mod engine;
 mod formatting;
+mod github;
 mod gitlab;
 mod launcher;
 mod library;
@@ -16,6 +17,7 @@ mod submission;
 use anyhow::{Context, Result, bail, ensure};
 use engine::regular_under;
 use serde::{Deserialize, Serialize};
+use source::Provider;
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -56,7 +58,7 @@ struct Handoff {
     // Keyed by the original proposal, even when the edited text changes.
     #[serde(default)]
     edits: BTreeMap<String, String>,
-    // A published note keeps its last confirmed text until GitLab accepts the
+    // A published note keeps its last confirmed text until the server accepts the
     // correction. A local save must never turn it back into a new proposal.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     corrections: BTreeMap<String, String>,
@@ -78,7 +80,7 @@ impl Handoff {
 
     fn save(&self, folder: &Path) -> Result<()> {
         engine::write_atomic(&folder.join(STORE), &serde_json::to_vec(self)?)?;
-        // Make the rename durable before handing a request to glab.
+        // Make the rename durable before handing a request to the remote CLI.
         fs::File::open(folder)?.sync_all()?;
         Ok(())
     }
@@ -267,7 +269,7 @@ impl Draft {
         match link.receipts.get(&self.id) {
             Some(Some(_)) if self.modified() => "Publié · Modifications locales",
             Some(Some(_)) => "Publié",
-            Some(None) => "Envoi incertain, vérifier sur GitLab",
+            Some(None) => "Envoi incertain, vérifier sur la plateforme",
             None if self.target.is_none() => "Ancre ou fil introuvable, lecture seule",
             None if link.edits.contains_key(&self.id) => "Brouillon modifié",
             None => "Brouillon",
@@ -298,14 +300,15 @@ impl Draft {
         Ok(())
     }
 
-    fn check_editor(&self) -> Result<()> {
+    fn check_editor(&self, provider: Provider) -> Result<()> {
         self.check_markdown()?;
         ensure!(!self.body.trim().is_empty(), "Le commentaire est vide.");
         ensure!(
-            !self.body.lines().any(|line| line
-                .trim_start()
-                .strip_prefix('/')
-                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))),
+            provider != Provider::GitLab
+                || !self.body.lines().any(|line| line
+                    .trim_start()
+                    .strip_prefix('/')
+                    .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphabetic()))),
             "Ce texte contient une possible commande rapide GitLab. Envoi refusé."
         );
         Ok(())
@@ -323,7 +326,7 @@ struct Review {
     folder: PathBuf,
     runtime: PathBuf,
     url: String,
-    gitlab: bool,
+    provider: Option<Provider>,
     head: String,
     base: String,
     link: Handoff,
@@ -350,7 +353,72 @@ fn check_checkout(checkout: &Path, head: &str) -> Result<()> {
     Ok(())
 }
 
+enum Destination {
+    GitLab(Option<Vec<u8>>),
+    GitHub(github::PullRequest),
+}
+
 impl Review {
+    fn remote(&self) -> Result<Provider> {
+        self.provider.context("Cette revue est locale.")
+    }
+
+    fn destination(&self, batch: Option<(&[Draft], Decision)>) -> Result<Destination> {
+        match self.remote()? {
+            Provider::GitLab => {
+                let diffs = batch
+                    .map(|(drafts, decision)| {
+                        gitlab::preflight(&self.url, &self.base, &self.head, drafts, decision)
+                    })
+                    .transpose()?;
+                Ok(Destination::GitLab(diffs))
+            }
+            Provider::GitHub => {
+                let pull = github::PullRequest::new(&self.url, &self.base, &self.head)?;
+                if let Some((drafts, decision)) = batch {
+                    pull.preflight(drafts, decision)?;
+                }
+                Ok(Destination::GitHub(pull))
+            }
+        }
+    }
+
+    fn suggestion(&self, draft: &Draft) -> Option<String> {
+        let Target::Inline { path, start, end } = draft.target.as_ref()? else {
+            return None;
+        };
+        let checkout = self.folder.join("checkout");
+        let git = |args: &[&str]| {
+            let output = crate::engine::git(&checkout)
+                .env("GIT_NO_LAZY_FETCH", "1")
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .ok()?;
+            output.status.success().then_some(output.stdout)
+        };
+        // Only quote tracked content from the exact revision under review.
+        let blob = git(&["cat-file", "blob", &format!("{}:{path}", self.head)])?;
+        let source = std::str::from_utf8(&blob).ok()?;
+        if self.provider == Some(Provider::GitHub) {
+            return formatting::suggestion_block(source, *start, *end, "suggestion");
+        }
+        let diff = git(&[
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--unified=3",
+            &self.base,
+            &self.head,
+            "--",
+            path,
+        ])
+        .unwrap_or_default();
+        gitlab::suggestion_block(source, &String::from_utf8_lossy(&diff), *start, *end)
+    }
+
     fn load(folder: &Path) -> Result<Self> {
         let session = engine::load_review(folder)?;
         let link = Handoff::read(folder)?;
@@ -369,7 +437,7 @@ impl Review {
         let mut review = Self {
             folder: folder.into(),
             runtime,
-            gitlab: session.gitlab_url.is_some(),
+            provider: session.provider(),
             url: session.source,
             head: session.head,
             base: session.base,
@@ -416,7 +484,9 @@ impl Review {
     }
 
     fn available(&self, draft: &Draft) -> bool {
-        self.gitlab && draft.target.is_some() && !self.link.receipts.contains_key(&draft.id)
+        self.provider.is_some()
+            && draft.target.is_some()
+            && !self.link.receipts.contains_key(&draft.id)
     }
 
     fn editable(&self, draft: &Draft) -> bool {
@@ -612,9 +682,10 @@ impl Review {
         // A click can come from an older card. Resolve the saved text under
         // the same lock as the receipt, even before the next LSP refresh.
         let mut current = Self::load(folder)?;
+        let provider = current.remote()?;
         ensure!(
-            current.gitlab && current.base == base && current.head == head,
-            "La révision de la MR a changé. Vérifie la revue avant de publier."
+            current.base == base && current.head == head,
+            "La révision a changé. Vérifie la revue avant de publier."
         );
         let latest = current.latest_draft(draft)?.clone();
         if let Some(publication) = &draft.published {
@@ -625,67 +696,94 @@ impl Review {
                 "Aucune correction à envoyer pour ce commentaire."
             );
             current.update_note(&latest, publication)?;
-            return Ok("Commentaire mis à jour sur GitLab.".into());
+            return Ok(format!("Commentaire mis à jour sur {}.", provider.name()));
         }
-        current.publish_draft(&latest, None)?;
-        Ok("Commentaire publié sur GitLab.".into())
+        ensure!(
+            current.available(&latest),
+            "Brouillon déjà envoyé ou indisponible."
+        );
+        latest.check_editor(provider)?;
+        let destination = current.destination(None)?;
+        current.publish_draft(&latest, &destination)?;
+        Ok(format!("Commentaire publié sur {}.", provider.name()))
     }
 
     fn update_note(&mut self, draft: &Draft, publication: &Publication) -> Result<()> {
-        draft.check_editor()?;
-        gitlab::update(
-            &self.url,
-            &self.base,
-            &self.head,
-            draft.target.as_ref().context("Ancre ou fil introuvable.")?,
-            publication,
-            &draft.body,
-            || {
-                check_checkout(&self.folder.join("checkout"), &self.head)?;
-                draft.check_editor()
-            },
-        )?;
+        let provider = self.remote()?;
+        draft.check_editor(provider)?;
+        let before = || {
+            check_checkout(&self.folder.join("checkout"), &self.head)?;
+            draft.check_editor(provider)
+        };
+        match provider {
+            Provider::GitLab => gitlab::update(
+                &self.url,
+                &self.base,
+                &self.head,
+                draft.target.as_ref().context("Ancre ou fil introuvable.")?,
+                publication,
+                &draft.body,
+                before,
+            )?,
+            Provider::GitHub => github::PullRequest::new(&self.url, &self.base, &self.head)?
+                .update(draft, publication, before)?,
+        }
         self.link.edits.insert(draft.id.clone(), draft.body.clone());
         self.link.corrections.remove(&draft.id);
         self.link
             .save(&self.folder)
-            .context("Commentaire mis à jour sur GitLab, enregistrement local impossible.")
+            .context("Commentaire mis à jour à distance, enregistrement local impossible.")
     }
 
-    fn publish_draft(&mut self, draft: &Draft, diffs: Option<&[u8]>) -> Result<()> {
+    fn record_publication(&mut self, draft: &Draft, receipt: String, note_id: Option<u64>) {
+        self.link.receipts.insert(draft.id.clone(), Some(receipt));
+        if let Some(note) = note_id {
+            self.link.note_ids.insert(draft.id.clone(), note);
+        }
+        if draft.id.starts_with("summary-") {
+            self.link.edits.insert(draft.id.clone(), draft.body.clone());
+        }
+    }
+
+    fn publish_draft(&mut self, draft: &Draft, destination: &Destination) -> Result<()> {
         ensure!(
             self.available(draft),
             "Brouillon déjà envoyé ou indisponible."
         );
-        draft.check_editor()?;
-        let id = &draft.id;
-        let result = gitlab::publish(
-            &self.url,
-            &self.base,
-            &self.head,
-            draft.target.as_ref().context("Ancre ou fil introuvable.")?,
-            &draft.body,
-            diffs,
-            || {
-                check_checkout(&self.folder.join("checkout"), &self.head)?;
-                draft.check_editor()?;
-                self.link.receipts.insert(id.clone(), None);
-                self.link.save(&self.folder)
-            },
-        );
-        if let Ok((receipt, note_id)) = &result {
-            self.link.receipts.insert(id.clone(), Some(receipt.clone()));
-            if let Some(note) = note_id {
-                self.link.note_ids.insert(id.clone(), *note);
+        let provider = self.remote()?;
+        draft.check_editor(provider)?;
+        let before = || {
+            check_checkout(&self.folder.join("checkout"), &self.head)?;
+            draft.check_editor(provider)?;
+            self.link.receipts.insert(draft.id.clone(), None);
+            self.link.save(&self.folder)
+        };
+        let result = match destination {
+            Destination::GitLab(diffs) => gitlab::publish(
+                &self.url,
+                &self.base,
+                &self.head,
+                draft.target.as_ref().context("Ancre ou fil introuvable.")?,
+                &draft.body,
+                diffs.as_deref(),
+                before,
+            ),
+            Destination::GitHub(pull) => pull.publish(draft, before),
+        };
+        match result {
+            Ok((receipt, note_id)) => {
+                self.record_publication(draft, receipt, note_id);
+                self.link
+                    .save(&self.folder)
+                    .context("Commentaire publié, enregistrement local impossible")
             }
-            if id.starts_with("summary-") {
-                self.link.edits.insert(id.clone(), draft.body.clone());
+            Err(error) => {
+                if github::rejected(&error) && self.link.receipts.remove(&draft.id).is_some() {
+                    self.link.save(&self.folder)?;
+                }
+                Err(error)
             }
-            self.link
-                .save(&self.folder)
-                .context("Publié sur GitLab, enregistrement local impossible")?;
         }
-        result.map(|_| ())
     }
 }
 

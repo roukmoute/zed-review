@@ -57,7 +57,7 @@ static ADAPTER: LazyLock<Option<Arc<ZedReview>>> = LazyLock::new(|| {
 });
 
 // On GUI startup Zed replaces PATH from the user's login shell. Preserve
-// the launcher's GitLab client, including the offline one in the demo.
+// the launcher's GitHub and GitLab clients.
 pub fn capture_zed_review_launcher() {
     LazyLock::force(&ADAPTER);
 }

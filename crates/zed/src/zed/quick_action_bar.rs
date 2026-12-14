@@ -152,7 +152,7 @@ impl Render for QuickActionBar {
                 .style(ButtonStyle::Tinted(ui::TintColor::Accent))
                 .label_size(LabelSize::Small)
                 .tooltip(Tooltip::text(
-                    "Choisir les commentaires et la décision sur la MR GitLab",
+                    "Choisir les commentaires à publier et la décision de revue",
                 ))
                 .on_click(move |_, _, cx| {
                     editor.update(cx, |editor, cx| editor.open_zed_review_submission(cx));

@@ -1,5 +1,6 @@
 use crate::{engine, gitlab};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,12 +37,18 @@ pub(crate) fn prepare(input: &str, base: Option<&str>, head: Option<&str>) -> Re
 
 pub(crate) fn import(
     repository: &Path,
-    url: Option<&str>,
+    gitlab: Option<&str>,
+    github: Option<&str>,
     base: &str,
     head: &str,
 ) -> Result<PathBuf> {
     let repository = repository_root(repository)?;
-    let url = url.map(gitlab_url).transpose()?;
+    let url = match (gitlab, github) {
+        (Some(input), None) => Some(gitlab_url(input)?),
+        (None, Some(input)) => Some(Remote::github(input)?.url.into()),
+        (None, None) => None,
+        (Some(_), Some(_)) => anyhow::bail!("Choisis une seule destination pour la revue."),
+    };
     validate_pair(base, head)?;
     ensure!(
         commit(&repository, base)? == base && commit(&repository, head)? == head,
@@ -126,7 +133,8 @@ pub(crate) fn demo(repository: &Path, base: &str, head: &str) -> Result<PathBuf>
 
 fn create_local(repository: &Path, url: Option<&str>, base: &str, head: &str) -> Result<PathBuf> {
     let path = repository.to_str().context("Chemin de dépôt invalide.")?;
-    engine::create_session(url.unwrap_or(path), url, base, head, |destination| {
+    let gitlab = url.filter(|input| provider(input) == Some(Provider::GitLab));
+    engine::create_session(url.unwrap_or(path), gitlab, base, head, |destination| {
         checkout(destination, base, head, Origin::Local(path))
     })
 }
@@ -140,17 +148,46 @@ pub(crate) fn gitlab_url(input: &str) -> Result<String> {
     Ok(source.url.into())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Provider {
+pub(super) fn provider(url: &str) -> Option<Provider> {
+    Remote::parse(url).ok().map(|remote| remote.provider)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Provider {
     GitLab,
     GitHub,
 }
 
-struct Remote {
+impl Provider {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
+        }
+    }
+
+    pub(super) fn noun(self) -> &'static str {
+        match self {
+            Self::GitHub => "PR",
+            Self::GitLab => "MR",
+        }
+    }
+
+    pub(super) fn label(self, url: &str) -> String {
+        let marker = match self {
+            Self::GitHub => '#',
+            Self::GitLab => '!',
+        };
+        let number = url.rsplit('/').next().unwrap_or_default();
+        format!("{} {marker}{number}", self.noun())
+    }
+}
+
+pub(super) struct Remote {
     provider: Provider,
-    url: Url,
-    project: String,
-    number: u64,
+    pub(super) url: Url,
+    pub(super) project: String,
+    pub(super) number: u64,
 }
 
 impl Remote {
@@ -201,26 +238,18 @@ impl Remote {
         })
     }
 
-    fn github_metadata(&self) -> Result<Value> {
-        let output = Command::new("gh")
-            .current_dir("/")
-            .args([
-                "api",
-                "--hostname",
-                "github.com",
-                &format!("repos/{}/pulls/{}", self.project, self.number),
-            ])
-            .env("GH_PROMPT_DISABLED", "1")
-            .env("GH_NO_UPDATE_NOTIFIER", "1")
-            .stdin(Stdio::null())
-            .output()
-            .context("Installe gh pour ouvrir une pull request GitHub.")?;
+    pub(super) fn github(input: &str) -> Result<Self> {
+        let remote = Self::parse(input)?;
         ensure!(
-            output.status.success(),
-            "Lecture GitHub impossible. Vérifie ton accès avec gh auth status."
+            remote.provider == Provider::GitHub,
+            "URL de PR GitHub attendue."
         );
-        let metadata: Value =
-            serde_json::from_slice(&output.stdout).context("Réponse GitHub illisible.")?;
+        Ok(remote)
+    }
+
+    pub(super) fn github_metadata(&self) -> Result<Value> {
+        let metadata =
+            crate::github::get(&format!("repos/{}/pulls/{}", self.project, self.number))?;
         ensure!(
             metadata["html_url"]
                 .as_str()
@@ -376,7 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_canonical_gitlab_merge_request_is_publishable() -> Result<()> {
+    fn remote_urls_cannot_switch_providers() -> Result<()> {
         let merge_request = "https://gitlab.example:8443/team/subgroup/project/-/merge_requests/12";
         assert_eq!(
             gitlab_url(&format!("{merge_request}/?view=inline#note_17"))?,
@@ -389,6 +418,8 @@ mod tests {
         assert_eq!(remote.project, "team/project");
         assert_eq!(remote.number, 42);
         assert!(gitlab_url(pull_request).is_err());
+        assert!(Remote::github(merge_request).is_err());
+        assert_eq!(Remote::github(pull_request)?.number, 42);
         for malformed in [
             "https://github.com/team/sub/project/pull/42",
             "https://github.com:8443/team/project/pull/42",

@@ -1,10 +1,10 @@
 //! Comment editor for Zed Review. The GUI has no publishing capability.
 //! Its private pipes carry display data and the user's save or publish choice.
-//! Only the original LSP can validate the destination and contact GitLab.
+//! Only the original LSP can validate the destination and publish remotely.
 use super::{
     Draft, Review,
     formatting::{self, Format},
-    gitlab,
+    source::Provider,
 };
 use crate::appearance::{
     self, ACCENT, ACTIVE_BG, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
@@ -30,7 +30,7 @@ struct Content {
     creating: bool,
     read_only: bool,
     editable: bool,
-    publishable: bool,
+    provider: Option<Provider>,
     published_body: Option<String>,
     title: String,
     destination: String,
@@ -67,14 +67,14 @@ pub(super) fn open(
     let content = Content {
         creating,
         read_only: preview,
-        publishable: review.gitlab,
+        provider: review.provider,
         editable: creating || review.editable(draft),
         published_body: draft.published.as_ref().map(|p| p.body.clone()),
         title: draft.title.clone(),
         destination: draft.destination.clone(),
         url: review.url.clone(),
         body: draft.body.clone(),
-        suggestion: gitlab::suggestion(review, draft),
+        suggestion: review.suggestion(draft),
     };
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--zed-editor")
@@ -183,6 +183,13 @@ fn editor_id() -> Id {
     Id::unique("zed-review-body")
 }
 
+impl Provider {
+    pub(super) fn publication_label(self, update: bool) -> String {
+        let action = if update { "Mettre à jour" } else { "Publier" };
+        format!("{action} sur {}", self.name())
+    }
+}
+
 impl Editor {
     fn submit(&self, publish: bool) -> Result<()> {
         send(
@@ -232,7 +239,6 @@ impl Editor {
             .on_hover_text(&self.content.title);
         };
         ui.horizontal(|ui| {
-            let mr = self.content.url.rsplit('/').next().unwrap_or_default();
             Frame::new()
                 .fill(background)
                 .corner_radius(6)
@@ -255,11 +261,10 @@ impl Editor {
                     );
                 });
             ui.label(
-                RichText::new(if self.content.publishable {
-                    format!("MR !{mr}")
-                } else {
-                    "Revue locale".into()
-                })
+                RichText::new(self.content.provider.map_or_else(
+                    || "Revue locale".to_owned(),
+                    |provider| provider.label(&self.content.url),
+                ))
                 .color(MUTED),
             )
             .on_hover_text(&self.content.url);
@@ -390,7 +395,7 @@ impl Editor {
                 .add_enabled(self.content.suggestion.is_some(), button)
                 .on_hover_text("Insérer les lignes commentées, puis modifier le code proposé")
                 .on_disabled_hover_text(
-                    "Sélectionne un commentaire sur une plage de code compatible avec GitLab.",
+                    "Sélectionne un commentaire sur une plage de code compatible.",
                 )
                 .clicked()
             {
@@ -578,18 +583,16 @@ impl eframe::App for Editor {
         let mut publish = false;
         let valid = !self.content.body.trim().is_empty();
         let published = self.content.published_body.as_ref();
-        let (save_label, send_label, tooltip, hint) = if published.is_some() {
+        let (save_label, tooltip, hint) = if published.is_some() {
             (
                 "Enregistrer localement",
-                "Mettre à jour sur GitLab",
-                "Modifier le commentaire existant sur la MR",
+                "Modifier le commentaire existant",
                 "Mise à jour du commentaire publié",
             )
         } else {
             (
                 "Enregistrer le brouillon",
-                "Publier sur GitLab",
-                "Publier immédiatement ce commentaire sur la MR",
+                "Publier immédiatement ce commentaire",
                 "Publication immédiate de ce commentaire",
             )
         };
@@ -610,9 +613,10 @@ impl eframe::App for Editor {
                         .clicked();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         save |= appearance::primary(ui, save_label, valid);
-                        if !self.content.publishable {
+                        let Some(provider) = self.content.provider else {
                             return;
-                        }
+                        };
+                        let send_label = provider.publication_label(published.is_some());
                         publish = ui
                             .add_enabled(
                                 valid && published != Some(&self.content.body),

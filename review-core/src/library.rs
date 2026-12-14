@@ -117,10 +117,11 @@ impl Library {
                 }
                 ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    let hint = if self.input.contains("/-/merge_requests/") {
-                        "GitLab · Envoi sur action explicite"
-                    } else {
-                        "Brouillons locaux · Export Markdown"
+                    let hint = match source::provider(self.input.trim()) {
+                        Some(provider) => {
+                            format!("{} · Envoi sur action explicite", provider.name())
+                        }
+                        None => "Brouillons locaux · Export Markdown".to_owned(),
                     };
                     ui.label(RichText::new(hint).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
