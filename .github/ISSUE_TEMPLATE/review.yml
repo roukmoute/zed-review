@@ -1,0 +1,34 @@
+name: Report a Zed Review issue
+description: Help reproduce a problem with the review library, editor or publishing.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove credentials, private URLs, source code and real review text.
+        If possible, reproduce the problem with `zed-review --demo`.
+  - type: input
+    attributes:
+      label: Zed Review version and Linux distribution
+      description: Run `zed-review --version` to get the release number.
+    validations:
+      required: true
+  - type: dropdown
+    attributes:
+      label: Review source
+      options:
+        - Local Git repository
+        - GitHub pull request
+        - GitLab merge request
+        - JSON import
+        - Built-in demo
+        - Installation or startup
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What happened and what did you expect?
+    validations:
+      required: true

@@ -11,7 +11,7 @@ Review code in the editor, keep your notes next to the lines they describe and f
 | GitLab merge request | Annotate, publish selected comments, update a published note, approve or request changes | Git access and authenticated `glab` for the host |
 | [JSON import](../review/README.md#import-drafts) | Bring in draft comments from another tool | A local repository containing both commits |
 
-GitHub comments and decisions are local only. Remote URLs open the code for review. Existing discussion history is not downloaded.
+GitHub reviews support local drafts and Markdown export. Publishing and review decisions are currently available on GitLab. Remote URLs open the code for review. Existing discussion history is not downloaded.
 
 ## Get started
 

@@ -30,7 +30,8 @@ packet = {
     "head": git("rev-parse", "HEAD"),
     "comments": [{"title": "Coverage", "body": "What happens if the list is empty?"}],
 }
-Path("review.json").write_text(json.dumps(packet))
+with Path("review.json").open("x") as stream:
+    json.dump(packet, stream)
 PY
 zed-review --import review.json
 ```
