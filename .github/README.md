@@ -1,6 +1,6 @@
 # Zed Review
 
-Review code in the editor, keep your notes next to the lines they describe and follow symbols with your language server. This is an independent Linux fork of [Zed 1.32.0](https://github.com/zed-industries/zed/tree/v1.32.0). It has a separate launcher, profile and review library. The review interface is in French.
+Review code in the editor, keep your notes next to the lines they describe and follow symbols with your language server. Zed Review is an independent fork of [Zed 1.32.0](https://github.com/zed-industries/zed/tree/v1.32.0) for macOS, Windows and Linux. It has a separate launcher, profile and review library. The review interface is in French.
 
 ![Zed Review showing a suggested change below a line of JavaScript](../review/example.png)
 
@@ -15,7 +15,34 @@ Every review supports local drafts and Markdown export. Opening a remote review 
 
 ## Get started
 
-Download the Linux x86_64 archive and checksum from [Releases](https://github.com/roukmoute/zed-review/releases). In the download directory, run the following commands with Git, Python 3 and the standard Linux desktop libraries installed.
+Download the archive for your computer and its matching `.sha256` file from [Releases](https://github.com/roukmoute/zed-review/releases). Install Git and check that `git --version` works. **Zed Review** includes its own editor. The demo needs no hosting account and sends no comments.
+
+| System | Archive |
+| --- | --- |
+| macOS, Apple Silicon (M series) | `zed-review-macos-aarch64.zip` |
+| macOS, Intel | `zed-review-macos-x86_64.zip` |
+| Windows x64 | `zed-review-windows-x86_64.zip` |
+| Linux x86_64 | `zed-review-linux-x86_64.tar.gz` |
+
+### macOS
+
+In the download directory, run `shasum -a 256 -c zed-review-macos-aarch64.zip.sha256` for Apple Silicon, or substitute `x86_64` for Intel. Unzip the archive and move **Zed Review.app** into **Applications**. The app has an ad hoc signature and has not been notarized by Apple. [Gatekeeper](https://support.apple.com/en-us/102445) may block the first launch.
+
+```sh
+"/Applications/Zed Review.app/Contents/MacOS/zed-review" --demo
+```
+
+### Windows
+
+Install Git for Windows with `git` on your PATH. In PowerShell, compare the result of `Get-FileHash .\zed-review-windows-x86_64.zip -Algorithm SHA256` with the checksum in the matching file. Extract the entire archive and open **zed-review.exe** inside the **zed-review** folder. Keep the **app** subfolder next to the launcher. The launcher is unsigned, so [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation) may show a warning. To try the demo, open PowerShell in the extracted **zed-review** folder.
+
+```powershell
+.\zed-review.exe --demo
+```
+
+### Linux
+
+Install Python 3 and a Vulkan-capable graphics stack. In the download directory, run the following commands. The installer checks for missing shared libraries and creates an application menu entry.
 
 ```sh
 sha256sum --check zed-review-linux-x86_64.tar.gz.sha256
@@ -24,7 +51,9 @@ tar -xzf zed-review-linux-x86_64.tar.gz
 ~/.local/bin/zed-review --demo
 ```
 
-The installer checks for missing shared libraries. A Vulkan-capable graphics stack is needed for Zed. Launch **Zed Review** from the application menu or run `zed-review` to open the library. You can try the included example without a hosting account. When Zed asks about project trust, review the project before granting trust. Language servers start after you trust the checkout.
+### Open a review
+
+Launch **Zed Review** to open the library. You can also use the command line. In the examples below, replace `zed-review` with your platform's launcher path from the demo command above. When Zed asks about project trust, review the project before granting trust. Language servers start after you trust the checkout.
 
 ```sh
 zed-review .
@@ -38,7 +67,7 @@ By default a local review compares HEAD with its first parent. An independent ch
 ## Review a change
 
 1. Hover over the left margin and click **+**, drag it across several lines, or select code and click **+** on the selection.
-2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** saves a local draft. Click the pencil on a card to edit it.
+2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** (**Cmd+S** on macOS) saves a local draft. Click the pencil on a card to edit it.
 3. Reopen the library and choose **Copier en Markdown** to copy the review. The command line also supports `--list`, `--open ID` and `--export ID`.
 4. **Publier sur GitHub** or **Publier sur GitLab** sends one comment immediately. Its card stays visible. To correct it, click the pencil and then **Mettre à jour**.
 5. For a group of comments or a decision, click **Envoyer la revue…**. Select the drafts you want to send and choose **Commenter**, **Approuver** or **Demander des modifications**. All drafts start unchecked. The final button sends your selection immediately.

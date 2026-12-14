@@ -8,7 +8,7 @@ body:
         If possible, reproduce the problem with `zed-review --demo`.
   - type: input
     attributes:
-      label: Zed Review version and Linux distribution
+      label: Zed Review version, operating system version and CPU architecture
       description: Run `zed-review --version` to get the release number.
     validations:
       required: true

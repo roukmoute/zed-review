@@ -4,11 +4,19 @@
 
 Each review has its own checkout of a committed revision. Git access is used to fetch objects into an isolated repository. The original checkout, current branch and uncommitted changes stay untouched. Git LFS objects and submodules are not downloaded automatically. A new pair of commits gets its own entry. Reopen a previous snapshot from the library or with `zed-review --open ID`.
 
-- The default library is `~/.local/share/zed-review/data/reviews`. Review metadata and comments live beside each checkout. Back up the entire data directory, including `zed.json`. Anyone with access to this directory can read the code and drafts.
-- The editor profile is `~/.local/share/zed-review/profile`. Install language support in this profile. If you manually configure a language server list, include `zed-review` alongside the server for the language.
-- The application is installed in `~/.local/share/zed-review/zed-review.app`. The base directory follows `XDG_DATA_HOME`. Reinstalling updates the binaries and keeps the existing profile and reviews.
-- For an isolated installation, set absolute paths in `ZED_REVIEW_DATA` and `ZED_REVIEW_PROFILE`. Use a separate profile for each library.
-- To remove the application, close it and delete only the app directory, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
+Use the [installation guide](../.github/README.md#get-started) for the download and demo commands. The launcher stores reviews under `data/reviews` and editor settings and extensions under `profile`, relative to the locations below.
+
+| System | Default location |
+| --- | --- |
+| macOS | `~/Library/Application Support/Zed Review` |
+| Windows | `%LOCALAPPDATA%\Zed Review` |
+| Linux | `~/.local/share/zed-review` or `$XDG_DATA_HOME/zed-review` |
+
+- Back up the entire `data` directory, including each checkout and its `zed.json`. Anyone with access to the directory can read the code and drafts.
+- Install language support in the review profile. If you manually configure a language server list, include `zed-review` alongside the server for the language.
+- For an isolated installation, set absolute paths in `ZED_REVIEW_DATA` and `ZED_REVIEW_PROFILE`. Use a separate profile for each library and quit Zed Review before switching profiles.
+- To update, quit Zed Review. Replace the app in Applications on macOS, extract into a fresh folder on Windows, or run the new installer on Linux. All three keep the existing profile and reviews.
+- To uninstall, delete the macOS app or the extracted Windows folder. On Linux, delete `zed-review.app` from the default location above, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
 
 ## Send a GitHub review
 
@@ -60,15 +68,42 @@ For a remote review, provide one top-level field, either `github_url` for the ca
 
 ## Build from source
 
-Check out the `review` branch on Linux x86_64. Install rustup, Python 3, Git, Clang, binutils, jq and the [Zed Linux dependencies](https://zed.dev/docs/development/linux). The upstream `script/linux` installs system packages. The editor uses the pinned Rust toolchain from the repository root.
+Check out the `review` branch, install Git, Python 3 and rustup, and run the commands for your system from the repository root. The editor uses the pinned Rust toolchain. The editor and CLI are built separately.
+
+### macOS on Apple Silicon or Intel
+
+Set up the [Zed macOS build dependencies](https://zed.dev/docs/development/macos) including Xcode. Use a native shell on the architecture you want to package.
 
 ```sh
+./script/generate-licenses
+python3 review/build-native.py
+```
+
+### Windows x64
+
+Install the [Zed Windows build dependencies](https://zed.dev/docs/development/windows). Run the following in a Visual Studio Developer PowerShell session with the x64 C++ tools.
+
+```powershell
+./script/generate-licenses.ps1
+python review/build-native.py
+```
+
+The native packaging scripts extract the ZIP in a temporary directory, prepare a demo in a separate library and test the packaged launcher before writing the ZIP and checksum to `target`.
+
+### Linux x86_64
+
+Install Clang, binutils, jq and the [Zed Linux dependencies](https://zed.dev/docs/development/linux). The upstream `script/linux` installs system packages. Generate dependency notices before building a distributable archive.
+
+```sh
+./script/generate-licenses
 ./review/build
 ./target/zed-review/install
 ~/.local/bin/zed-review --help
 ```
 
-The editor and CLI are built separately. For a distributable build, generate dependency notices with `./script/generate-licenses` before building. The workflow runs tests, packages both executables and the installer, and publishes Linux archives and SHA256 checksums for `review-v*` tags.
+### Releases
+
+The [Zed Review workflow](../.github/workflows/zed-review.yml) tests the review engine on pushes and pull requests. A manual run builds packages for the selected platform or all four targets. A run on `review` with all platforms and the draft option prepares a draft release once every package passes. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
 
 ## Development
 
