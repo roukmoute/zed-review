@@ -17,7 +17,7 @@ Every review supports local drafts and Markdown export. Opening a remote review 
 
 Download the archive for your computer and its matching `.sha256` file from [Releases](https://github.com/roukmoute/zed-review/releases). Install Git and check that `git --version` works. **Zed Review** includes its own editor. The demo needs no hosting account and sends no comments.
 
-| System | Archive |
+| System | Prebuilt archive name |
 | --- | --- |
 | macOS, Apple Silicon (M series) | `zed-review-macos-aarch64.zip` |
 | macOS, Intel | `zed-review-macos-x86_64.zip` |
@@ -26,7 +26,9 @@ Download the archive for your computer and its matching `.sha256` file from [Rel
 
 ### macOS
 
-In the download directory, run `shasum -a 256 -c zed-review-macos-aarch64.zip.sha256` for Apple Silicon, or substitute `x86_64` for Intel. Unzip the archive and move **Zed Review.app** into **Applications**. The app has an ad hoc signature and has not been notarized by Apple. [Gatekeeper](https://support.apple.com/en-us/102445) may block the first launch.
+If the release has no prebuilt ZIP for your Mac, the [macOS source kit for 0.2.1](https://github.com/roukmoute/zed-review/releases/download/v0.2.1/zed-review-macos-source.zip) builds either version locally. Check the download with `shasum -a 256 -c zed-review-macos-source.zip.sha256`, extract the folder and read `README.txt`. Run `Build Zed Review.command` on your Mac with Xcode, Git, rustup, Python 3 and CMake installed. This downloads dependencies, compiles the editor and creates a ZIP for the current machine. See the [build guide](../review/README.md#macos-on-apple-silicon-or-intel).
+
+For a prebuilt ZIP, in the download directory run `shasum -a 256 -c zed-review-macos-aarch64.zip.sha256` for Apple Silicon, or substitute `x86_64` for Intel. Unzip the archive and move **Zed Review.app** into **Applications**. The app has an ad hoc signature and has not been notarized by Apple. [Gatekeeper](https://support.apple.com/en-us/102445) may block the first launch.
 
 ```sh
 "/Applications/Zed Review.app/Contents/MacOS/zed-review" --demo

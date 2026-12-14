@@ -72,7 +72,7 @@ Check out the `review` branch, install Git, Python 3 and rustup, and run the com
 
 ### macOS on Apple Silicon or Intel
 
-Set up the [Zed macOS build dependencies](https://zed.dev/docs/development/macos) including Xcode. Use a native shell on the architecture you want to package.
+Set up the [Zed macOS build dependencies](https://zed.dev/docs/development/macos) including Xcode with the macOS SDK and CMake. Use a native shell on the architecture you want to package. If you have the macOS source kit, it already includes the notices. Use its bundled build command or run just the Python command below inside its `source` directory.
 
 ```sh
 ./script/generate-licenses
