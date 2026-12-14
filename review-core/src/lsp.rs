@@ -109,7 +109,8 @@ impl Review {
                 "data":{"runId": self.link.run_id, "draftId": draft.id, "provider": self.provider,
                     "available": self.available(draft) && !self.in_review(draft),
                     "inReview": self.in_review(draft),
-                    "editable": self.editable(draft), "published": draft.published.is_some(), "modified": draft.modified()}
+                    "editable": self.editable(draft), "published": draft.published.is_some(),
+                    "modified": self.provider.is_some() && draft.modified()}
             }));
         }
         files
@@ -418,7 +419,9 @@ impl Server<'_> {
             }
             Some(UPDATE) => {
                 ensure!(
-                    args == &review.arguments(draft, UPDATE) && draft.modified(),
+                    review.provider.is_some()
+                        && args == &review.arguments(draft, UPDATE)
+                        && draft.modified(),
                     "Aucune correction à envoyer pour ce commentaire."
                 );
                 return self.publish_one(draft.clone());

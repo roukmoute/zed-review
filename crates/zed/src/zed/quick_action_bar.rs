@@ -27,6 +27,7 @@ use ui::{
 };
 use vim_mode_setting::{HelixModeSetting, VimModeSetting};
 use workspace::item::ItemBufferKind;
+use workspace::notifications::NotifyTaskExt;
 use workspace::{
     ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, Workspace, item::ItemHandle,
 };
@@ -140,6 +141,26 @@ impl Render for QuickActionBar {
         let has_available_code_actions = editor_value.has_available_code_actions_for_selection();
         let code_action_enabled = editor_value.code_actions_enabled_for_toolbar(cx);
         let focus_handle = editor_value.focus_handle(cx);
+
+        let browse_button = project::lsp_store::can_browse_zed_reviews().then(|| {
+            let editor = editor.clone();
+            let workspace = self.workspace.clone();
+            Button::new("zed-review-browse", "Revues")
+                .start_icon(Icon::new(IconName::PullRequest).size(IconSize::Small))
+                .style(ButtonStyle::Subtle)
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text("Parcourir les MR GitLab et les PR GitHub"))
+                .on_click(move |_, window, cx| {
+                    let root = editor.project_path(cx).and_then(|path| {
+                        let project = editor.read(cx).project()?.read(cx);
+                        let worktree = project.worktree_for_id(path.worktree_id, cx)?;
+                        let worktree = worktree.read(cx);
+                        worktree.is_local().then(|| worktree.abs_path())
+                    });
+                    cx.background_spawn(project::lsp_store::browse_zed_reviews(root))
+                        .detach_and_notify_err(workspace.clone(), window, cx);
+                })
+        });
 
         let review_button = editor_value.supports_zed_review_submission(cx).then(|| {
             let editor = editor.clone();
@@ -724,6 +745,7 @@ impl Render for QuickActionBar {
         h_flex()
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
+            .children(browse_button)
             .children(review_button)
             .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))

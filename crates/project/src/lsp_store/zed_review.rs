@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use async_trait::async_trait;
 use collections::HashMap;
 use futures::{FutureExt, lock::OwnedMutexGuard};
@@ -13,10 +13,12 @@ use language::{
     LspAdapterDelegate, Toolchain,
 };
 use lsp::{LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerName};
-use util::{ResultExt, paths::SanitizedPath};
+use util::{ResultExt, command, paths::SanitizedPath};
 
 const NAME: &str = "zed-review";
 const DATA: &str = "ZED_REVIEW_DATA";
+const PROFILE: &str = "ZED_REVIEW_PROFILE";
+const CLI: &str = "ZED_REVIEW_CLI";
 
 // Keep the same language names as Zed Review's extension manifest.
 #[rustfmt::skip]
@@ -44,14 +46,22 @@ static ADAPTER: LazyLock<Option<Arc<ZedReview>>> = LazyLock::new(|| {
     if !Path::new(&data).is_absolute() {
         return None;
     }
+    let mut launcher_env = HashMap::from_iter([
+        ("PATH".into(), std::env::var("PATH").log_err()?),
+        (DATA.into(), data.clone()),
+    ]);
+    for key in [PROFILE, CLI] {
+        if let Ok(value) = std::env::var(key)
+            && Path::new(&value).is_absolute()
+        {
+            launcher_env.insert(key.into(), value);
+        }
+    }
     Some(Arc::new(ZedReview {
         executable: std::env::current_exe()
             .and_then(|path| path.canonicalize())
             .log_err()?,
-        launcher_env: HashMap::from_iter([
-            ("PATH".into(), std::env::var("PATH").log_err()?),
-            (DATA.into(), data.clone()),
-        ]),
+        launcher_env,
         data: data.into(),
     }))
 });
@@ -60,6 +70,42 @@ static ADAPTER: LazyLock<Option<Arc<ZedReview>>> = LazyLock::new(|| {
 // the launcher's GitHub and GitLab clients.
 pub fn capture_zed_review_launcher() {
     LazyLock::force(&ADAPTER);
+}
+
+pub fn can_browse_zed_reviews() -> bool {
+    ADAPTER.as_ref().is_some_and(|adapter| {
+        adapter.launcher_env.contains_key(PROFILE)
+            && (cfg!(target_os = "macos") || adapter.launcher_env.contains_key(CLI))
+    })
+}
+
+pub async fn browse_zed_reviews(root: Option<Arc<Path>>) -> Result<()> {
+    let adapter = ADAPTER
+        .as_ref()
+        .context("Lanceur Zed Review introuvable.")?;
+    let mut command = command::new_command(&adapter.executable);
+    command
+        .envs(&adapter.launcher_env)
+        .current_dir(&adapter.data)
+        .stdin(command::Stdio::null())
+        .stdout(command::Stdio::null())
+        .stderr(command::Stdio::null())
+        .args(["--review", "--browse"]);
+    if let Some(root) = root
+        && adapter.accepts(&root)
+        && let Some(id) = root.parent().and_then(Path::file_name)
+    {
+        command.arg(id);
+    }
+    let status = command
+        .status()
+        .await
+        .context("Impossible d’ouvrir les revues.")?;
+    ensure!(
+        status.success(),
+        "Le sélecteur de revues a quitté de façon inattendue."
+    );
+    Ok(())
 }
 
 pub fn register_zed_review(languages: &LanguageRegistry) {

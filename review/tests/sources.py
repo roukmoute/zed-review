@@ -128,7 +128,8 @@ def exercise(editor, home):
     assert (info["base"], info["head"]) == (target, head)
     assert len({local, merge_request, pull_request}) == 3
 
-    publishing = {"zed-review.publish", "zed-review.update", "zed-review.submit"}
+    publishing = {"zed-review.publish", "zed-review.update", "zed-review.submit",
+                  "zed-review.togglePending"}
     for folder in (local, merge_request, pull_request):
         with server(editor, folder, env) as (_, _, commands):
             if folder == local:
@@ -140,7 +141,7 @@ def exercise(editor, home):
     before = set(library.iterdir())
     (home / "gh.json").write_text(json.dumps(dict(github, number=99)))
     prepare(GITHUB, success=False)
-    (home / "glab.json").write_text(json.dumps(dict(gitlab, state="closed")))
+    (home / "glab.json").write_text(json.dumps(dict(gitlab, state="unknown")))
     prepare(GITLAB, success=False)
     # A force push between the API read and the fetch must not create a review.
     moved = dict(gitlab, sha=target, diff_refs=dict(head_sha=target, base_sha=base))
@@ -150,8 +151,56 @@ def exercise(editor, home):
     assert code.read_text() == "uncommitted"
     assert [line.split()[0] for line in calls.read_text().splitlines()] == ["glab", "gh", "gh", "glab", "glab"]
 
+    for folder, address, provider, client, metadata, revision in [
+        (merge_request, GITLAB, "gitlab_url", "glab", gitlab, base),
+        (pull_request, GITHUB, "github_url", "gh", github, target),
+    ]:
+        packet = dict(version=1, repository=str(source), base=revision, head=head,
+                      comments=[dict(title="Note", body="Keep this draft",
+                                     path="client.js", start=1, end=1)])
+        packet[provider] = address
+        path = home / "draft.json"
+        path.write_text(json.dumps(packet))
+        assert prepare("--import", path)[0] == folder
+        drafts = (folder / "zed.json").read_bytes()
+        calls.write_text("")
+        response = home / (client + ".json")
+        response.write_text(json.dumps(dict(metadata, state="closed")))
+        archived, info = prepare(address)
+        assert archived == folder and info["archived"]
+        assert (archived / "zed.json").read_bytes() == drafts
+        assert prepare("--import", path)[1]["archived"]
+        assert "Keep this draft" in run(editor, "--review", "--export", folder.name)
+        with server(editor, folder, env) as (send, read, commands):
+            assert publishing.isdisjoint(commands) and "zed-review.add" in commands
+            card = read()["params"]["diagnostics"][0]["data"]
+            assert card["editable"] and not card["available"] and card["provider"] is None
+            send("workspace/executeCommand", {
+                "command": "zed-review.publish",
+                "arguments": [card["runId"], card["draftId"], False]}, 2)
+            refusal = read()
+            assert refusal["method"] == "window/showMessage" and refusal["params"]["type"] == 1
+            assert read().get("id") == 2
+
+        response.write_text(json.dumps(metadata))
+        reopened, info = prepare(address)
+        assert reopened == folder and not info.get("archived")
+        assert (reopened / "zed.json").read_bytes() == drafts
+        with server(editor, folder, env) as (_, _, commands):
+            assert publishing.issubset(commands)
+        assert [line.split()[0] for line in calls.read_text().splitlines()] == [client, client]
+
+    # A merged request can outlive its temporary merge-request ref.
+    run("git", "update-ref", "-d", "refs/merge-requests/12/head")
+    (home / "glab.json").write_text(json.dumps(dict(
+        gitlab, state="merged", diff_refs=dict(head_sha=head, base_sha=target))))
+    archived, info = prepare(GITLAB)
+    assert archived != merge_request and info["archived"]
+    with server(editor, archived, env) as (_, _, commands):
+        assert publishing.isdisjoint(commands)
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(sys.argv[1]).resolve(strict=True), Path(directory).resolve())
-    print("PASS: local Git, GitLab and GitHub sources, read-only startup and stale refs")
+    print("PASS: local Git, GitLab and GitHub, closed and reopened reviews, stale refs")

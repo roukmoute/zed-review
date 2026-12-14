@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 const HELP: &str = "Zed Review · independent code review for Git, GitHub and GitLab
 
   zed-review                              Open the library
+  zed-review --browse [ID]                Browse merge requests and pull requests
   zed-review PATH [--base REF] [--head REF]
   zed-review HTTPS_MR_OR_PR_URL
   zed-review --import FILE.json
@@ -102,6 +103,7 @@ pub(crate) struct Entry {
     pub source: String,
     pub head: String,
     pub count: usize,
+    pub archived: bool,
 }
 
 pub(crate) fn list() -> Result<Vec<Entry>> {
@@ -125,6 +127,7 @@ pub(crate) fn list() -> Result<Vec<Entry>> {
                     source: session.source,
                     head: session.head,
                     count,
+                    archived: session.archived,
                 },
             ));
         }
@@ -169,7 +172,7 @@ fn first_file(review: &Review) -> Result<Option<OsString>> {
         path.push(format!(":{}", location.end));
         return Ok(Some(path));
     }
-    let revisions = if review.provider == Some(source::Provider::GitHub) {
+    let revisions = if source::provider(&review.url) == Some(source::Provider::GitHub) {
         format!("{}...{}", review.base, review.head)
     } else {
         format!("{}..{}", review.base, review.head)
@@ -296,8 +299,15 @@ pub(crate) fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn run_with_output(args: &[OsString], out: &mut impl Write) -> Result<()> {
-    if args.is_empty() {
-        return crate::library::show();
+    match args {
+        [] => return crate::library::show(crate::library::Start::Recent),
+        [flag] if flag == "--browse" => return crate::library::show(crate::library::Start::Browse),
+        [flag, id] if flag == "--browse" => {
+            let id = id.to_str().context("Identifiant de revue invalide.")?;
+            let session = engine::load_review(&stored(id)?)?;
+            return crate::library::show(crate::library::Start::Current(session.source));
+        }
+        _ => {}
     }
     let mut base = None;
     let mut head = None;

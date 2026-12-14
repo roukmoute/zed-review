@@ -2,7 +2,9 @@
 //! No forge URLs, shell commands or comment bodies come from LSP arguments.
 mod appearance;
 mod batch;
+mod browser;
 mod card;
+mod catalog;
 mod editor;
 mod engine;
 mod formatting;
@@ -412,7 +414,7 @@ impl Review {
         // Only quote tracked content from the exact revision under review.
         let blob = git(&["cat-file", "blob", &format!("{}:{path}", self.head)])?;
         let source = std::str::from_utf8(&blob).ok()?;
-        if self.provider == Some(Provider::GitHub) {
+        if source::provider(&self.url) == Some(Provider::GitHub) {
             return formatting::suggestion_block(source, *start, *end, "suggestion");
         }
         let diff = git(&[

@@ -18,6 +18,15 @@ Use the [installation guide](../.github/README.md#get-started) for the download 
 - To update, quit Zed Review. Replace the app in Applications on macOS, extract into a fresh folder on Windows, or run the new installer on Linux. All three keep the existing profile and reviews.
 - To uninstall, delete the macOS app or the extracted Windows folder. On Linux, delete `zed-review.app` from the default location above, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
 
+## Find a review
+
+Zed Review 0.4.0 opens on **Revues récentes** without contacting GitLab or GitHub. **Rouvrir** reopens the saved revision. To get the latest revision, click **GitLab** or **GitHub** and select a repository and a row. The **Revues** button in the editor opens the browser on the current repository when available. You can also run `zed-review --browse`.
+
+- Sign in with `glab auth login` or `gh auth login`. For a self-managed GitLab server, sign in with `glab auth login --hostname gitlab.example` and paste its HTTPS address in the top field. **Tous les projets** lists accessible merge requests across that server.
+- Paste a repository URL to browse a project outside your membership list. A direct MR or PR link opens the review immediately. From a single project, type a number such as `!123` or `#42` into the search field and press Enter to open it.
+- The default list shows open requests by most recent activity. Choose a state, author, reviewer or assignee, label and target branch. Text and filters apply to the loaded rows. Use **Charger la suite** to load another page of 50. On GitLab, **Rechercher** also searches titles and descriptions on the server.
+- Closed and merged requests support local notes and export only. Opening a new snapshot requires the server to still provide the associated commits. A previously saved snapshot remains available from **Revues récentes**.
+
 ## Prepare a review on GitHub or GitLab
 
 From version 0.3.0, **Démarrer une revue** and **Ajouter à la revue** save a local selection alongside the drafts for the current snapshot. Saving, editing or reopening these drafts makes no request to publish or create a remote pending review. A new revision has a separate selection. Local Git snapshots still support drafts and Markdown export.

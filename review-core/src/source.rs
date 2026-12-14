@@ -126,17 +126,27 @@ pub(crate) fn demo(repository: &Path, base: &str, head: &str) -> Result<PathBuf>
     let path = repository
         .to_str()
         .context("Chemin de démonstration illisible.")?;
-    engine::create_session("Démo · Facturation", None, base, head, |destination| {
-        checkout(destination, base, head, Origin::Local(path))
-    })
+    engine::create_session(
+        "Démo · Facturation",
+        None,
+        base,
+        head,
+        None,
+        |destination| checkout(destination, base, head, Origin::Local(path)),
+    )
 }
 
 fn create_local(repository: &Path, url: Option<&str>, base: &str, head: &str) -> Result<PathBuf> {
     let path = repository.to_str().context("Chemin de dépôt invalide.")?;
     let gitlab = url.filter(|input| provider(input) == Some(Provider::GitLab));
-    engine::create_session(url.unwrap_or(path), gitlab, base, head, |destination| {
-        checkout(destination, base, head, Origin::Local(path))
-    })
+    engine::create_session(
+        url.unwrap_or(path),
+        gitlab,
+        base,
+        head,
+        None,
+        |destination| checkout(destination, base, head, Origin::Local(path)),
+    )
 }
 
 pub(crate) fn gitlab_url(input: &str) -> Result<String> {
@@ -190,26 +200,48 @@ pub(super) struct Remote {
     pub(super) number: u64,
 }
 
+pub(super) fn remote_address(input: &str, malformed: &'static str) -> Result<(Provider, Url)> {
+    let input = input.split(['?', '#']).next().context(malformed)?;
+    let input = input.strip_suffix('/').unwrap_or(input);
+    let url = Url::parse(input).context(malformed)?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some_and(|host| !host.starts_with('-'))
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.port() != Some(0)
+            && (url.as_str() == input
+                || (url.path() == "/" && &url[..Position::BeforePath] == input)),
+        "{malformed}"
+    );
+    let provider = if url.host_str() == Some("github.com") {
+        ensure!(url.port().is_none(), "{malformed}");
+        Provider::GitHub
+    } else {
+        Provider::GitLab
+    };
+    Ok((provider, url))
+}
+
+pub(super) fn valid_project(provider: Provider, project: &str) -> bool {
+    project.contains('/')
+        && (provider != Provider::GitHub || project.split('/').count() == 2)
+        && project.split('/').all(|segment| {
+            !segment.is_empty()
+                && !segment.starts_with(['-', '.'])
+                && segment
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+        })
+}
+
 impl Remote {
-    fn parse(input: &str) -> Result<Self> {
+    pub(super) fn parse(input: &str) -> Result<Self> {
         let malformed = "Adresse HTTPS de MR GitLab ou de pull request GitHub attendue.";
-        let input = input.split(['?', '#']).next().context(malformed)?;
-        let input = input.strip_suffix('/').unwrap_or(input);
-        let url = Url::parse(input).context(malformed)?;
-        ensure!(
-            url.scheme() == "https"
-                && url.host_str().is_some_and(|host| !host.starts_with('-'))
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.port() != Some(0)
-                && url.as_str() == input,
-            "{malformed}"
-        );
-        let (provider, separator) = if url.host_str() == Some("github.com") {
-            ensure!(url.port().is_none(), "{malformed}");
-            (Provider::GitHub, "/pull/")
-        } else {
-            (Provider::GitLab, "/-/merge_requests/")
+        let (provider, url) = remote_address(input, malformed)?;
+        let separator = match provider {
+            Provider::GitHub => "/pull/",
+            Provider::GitLab => "/-/merge_requests/",
         };
         let (project, number) = url
             .path()
@@ -217,15 +249,7 @@ impl Remote {
             .and_then(|path| path.rsplit_once(separator))
             .context(malformed)?;
         ensure!(
-            project.contains('/')
-                && (provider != Provider::GitHub || project.split('/').count() == 2)
-                && project.split('/').all(|segment| {
-                    !segment.is_empty()
-                        && !segment.starts_with(['-', '.'])
-                        && segment
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-                })
+            valid_project(provider, project)
                 && !number.starts_with('0')
                 && number.bytes().all(|c| c.is_ascii_digit()),
             "{malformed}"
@@ -248,23 +272,35 @@ impl Remote {
     }
 
     pub(super) fn github_metadata(&self) -> Result<Value> {
+        let metadata = self.github_snapshot()?;
+        ensure!(metadata["state"] == "open", "Cette PR n’est plus ouverte.");
+        Ok(metadata)
+    }
+
+    fn github_snapshot(&self) -> Result<Value> {
         let metadata =
             crate::github::get(&format!("repos/{}/pulls/{}", self.project, self.number))?;
         ensure!(
             metadata["html_url"]
                 .as_str()
                 .is_some_and(|address| address.eq_ignore_ascii_case(self.url.as_str()))
-                && metadata["number"] == self.number
-                && metadata["state"] == "open",
-            "La pull request demandée est fermée ou ne correspond pas à la réponse GitHub."
+                && metadata["number"] == self.number,
+            "La PR retournée par GitHub ne correspond pas à cette revue."
         );
         Ok(metadata)
     }
 
     fn prepare(&self) -> Result<PathBuf> {
         let metadata = match self.provider {
-            Provider::GitHub => self.github_metadata()?,
-            Provider::GitLab => gitlab::metadata(&self.url)?,
+            Provider::GitHub => self.github_snapshot()?,
+            Provider::GitLab => gitlab::snapshot(&self.url)?,
+        };
+        let archived = match (self.provider, metadata["state"].as_str()) {
+            (Provider::GitHub, Some("open")) | (Provider::GitLab, Some("opened")) => false,
+            (Provider::GitHub, Some("closed")) | (Provider::GitLab, Some("closed" | "merged")) => {
+                true
+            }
+            _ => anyhow::bail!("État de revue inconnu. Actualise la liste."),
         };
         let (base, head) = match self.provider {
             Provider::GitHub => (&metadata["base"]["sha"], &metadata["head"]["sha"]),
@@ -288,11 +324,12 @@ impl Remote {
             publication_url,
             base,
             head,
-            |destination| checkout(destination, base, head, Origin::Remote(self)),
+            Some(archived),
+            |destination| checkout(destination, base, head, Origin::Remote(self, archived)),
         )
     }
 
-    fn fetch(&self, destination: &Path, base: &str) -> Result<()> {
+    fn fetch(&self, destination: &Path, base: &str, head: &str, archived: bool) -> Result<()> {
         let https = format!("{}/{}.git", &self.url[..Position::BeforePath], self.project);
         let ssh = format!(
             "ssh://git@{}/{}.git",
@@ -311,11 +348,23 @@ impl Remote {
             ],
         };
         let fetch = |remote: &str| {
-            fetch_command(destination)
-                .arg(remote)
-                .args(&refs)
-                .output()
-                .map(|output| output.status.success())
+            let run = |refs: &[String]| {
+                fetch_command(destination)
+                    .arg(remote)
+                    .args(refs)
+                    .output()
+                    .map(|output| output.status.success())
+            };
+            // GitLab eventually removes refs/merge-requests/:iid/head after
+            // closure. The pinned commits can still be available in the repo.
+            let fetched = run(&refs)?;
+            if fetched || !archived {
+                return Ok(fetched);
+            }
+            run(&[
+                format!("{head}:refs/zed-review/head"),
+                format!("{base}:refs/zed-review/base"),
+            ])
         };
         ensure!(
             fetch(&https)? || fetch(&ssh)?,
@@ -327,7 +376,7 @@ impl Remote {
 
 enum Origin<'a> {
     Local(&'a str),
-    Remote(&'a Remote),
+    Remote(&'a Remote, bool),
 }
 
 // Do not keep a remote or a FETCH_HEAD containing a rewritten URL or credentials.
@@ -363,7 +412,7 @@ fn checkout(destination: &Path, base: &str, head: &str, source: Origin<'_>) -> R
         "Impossible de créer le dépôt de revue."
     );
     match source {
-        Origin::Remote(remote) => remote.fetch(destination, base)?,
+        Origin::Remote(remote, archived) => remote.fetch(destination, base, head, archived)?,
         Origin::Local(repository) => ensure!(
             fetch_command(destination)
                 .env("GIT_ALLOW_PROTOCOL", "file")

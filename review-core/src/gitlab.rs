@@ -85,8 +85,52 @@ pub(super) fn rejected(error: &anyhow::Error) -> bool {
     error.is::<Rejected>()
 }
 
-pub(crate) fn metadata(url: &Url) -> Result<Value> {
-    MergeRequest::new(Path::new("glab"), url)?.metadata()
+pub(crate) fn snapshot(url: &Url) -> Result<Value> {
+    MergeRequest::new(Path::new("glab"), url)?.snapshot()
+}
+
+fn command(glab: &Path, url: &Url) -> Command {
+    let host = &url[Position::BeforeHost..Position::AfterPort];
+    let mut cmd = crate::engine::api_command(glab);
+    cmd.arg("api")
+        .env("GITLAB_HOST", host)
+        .env("GLAB_SEND_TELEMETRY", "false")
+        .env("GLAB_NO_UPDATE_NOTIFIER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // A pasted self-hosted URL must not receive a global token meant
+    // for another instance. Let glab look up the account for this host.
+    for key in [
+        "GITLAB_TOKEN",
+        "GITLAB_ACCESS_TOKEN",
+        "OAUTH_TOKEN",
+        "CI_JOB_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
+    // glab 1.73 rejects a port in --hostname but accepts it in GITLAB_HOST.
+    if url.port().is_none() {
+        cmd.args(["--hostname", host]);
+    }
+    cmd
+}
+
+pub(super) fn get(glab: &Path, url: &Url, endpoint: &str, paginate: bool) -> Result<Vec<u8>> {
+    let mut cmd = command(glab, url);
+    if paginate {
+        cmd.arg("--paginate");
+    }
+    let response = cmd
+        .arg(endpoint)
+        .output()
+        .context("Impossible de lancer glab")?;
+    ensure!(
+        response.status.success(),
+        "Lecture GitLab impossible. Vérifie la connexion et l’authentification de glab sur {}.",
+        &url[Position::BeforeHost..Position::AfterPort]
+    );
+    Ok(response.stdout)
 }
 
 struct MergeRequest<'a> {
@@ -118,70 +162,30 @@ impl<'a> MergeRequest<'a> {
         })
     }
 
-    fn command(&self) -> Command {
-        let host = &self.url[Position::BeforeHost..Position::AfterPort];
-        let mut cmd = crate::engine::api_command(self.glab);
-        cmd.arg("api")
-            .env("GITLAB_HOST", host)
-            .env("GLAB_SEND_TELEMETRY", "false")
-            .env("GLAB_NO_UPDATE_NOTIFIER", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // A pasted self-hosted URL must not receive a global token meant
-        // for another instance. Let glab look up the account for this host.
-        for key in [
-            "GITLAB_TOKEN",
-            "GITLAB_ACCESS_TOKEN",
-            "OAUTH_TOKEN",
-            "CI_JOB_TOKEN",
-        ] {
-            cmd.env_remove(key);
-        }
-        // glab 1.73 rejects a port in --hostname but accepts it in GITLAB_HOST.
-        if self.url.port().is_none() {
-            cmd.args(["--hostname", host]);
-        }
-        cmd
-    }
-
     fn get(&self, endpoint: &str, paginate: bool) -> Result<Vec<u8>> {
-        let mut cmd = self.command();
-        if paginate {
-            cmd.arg("--paginate");
-        }
-        let response = cmd
-            .arg(endpoint)
-            .output()
-            .context("Impossible de lancer glab")?;
-        ensure!(
-            response.status.success(),
-            "Lecture GitLab impossible. Vérifie la connexion et l’authentification de glab sur {}.",
-            &self.url[Position::BeforeHost..Position::AfterPort]
-        );
-        Ok(response.stdout)
+        get(self.glab, self.url, endpoint, paginate)
     }
 
     fn diffs(&self) -> Result<Vec<u8>> {
         self.get(&format!("{}/diffs?per_page=100", self.endpoint), true)
     }
 
-    fn metadata(&self) -> Result<Value> {
+    fn snapshot(&self) -> Result<Value> {
         let metadata: Value = serde_json::from_slice(&self.get(&self.endpoint, false)?)
             .context("MR GitLab illisible")?;
         ensure!(
             metadata["web_url"] == self.url.as_str() && metadata["iid"] == self.iid,
             "La MR retournée par GitLab ne correspond pas à cette revue."
         );
-        ensure!(
-            metadata["state"] == "opened",
-            "Cette MR n’est plus ouverte."
-        );
         Ok(metadata)
     }
 
     fn refs(&self, base: &str, head: &str) -> Result<Value> {
-        let mut metadata = self.metadata()?;
+        let mut metadata = self.snapshot()?;
+        ensure!(
+            metadata["state"] == "opened",
+            "Cette MR n’est plus ouverte."
+        );
         let refs = metadata["diff_refs"].take();
         ensure!(
             refs["head_sha"] == head
@@ -387,7 +391,7 @@ impl<'a> MergeRequest<'a> {
         before_send: impl FnOnce() -> Result<()>,
     ) -> Result<Value> {
         let bytes = serde_json::to_vec(payload)?;
-        let mut request = self.command();
+        let mut request = command(self.glab, self.url);
         if include_status {
             request.arg("--include");
         }

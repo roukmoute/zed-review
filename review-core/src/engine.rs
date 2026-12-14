@@ -15,18 +15,23 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Session {
     pub source: String,
     pub gitlab_url: Option<String>,
     pub base: String,
     pub head: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 impl Session {
     // Keep the 0.1.0 session key. GitHub reviews already stored the canonical
     // PR as their source. A local checkout always has an absolute path.
     pub(super) fn provider(&self) -> Option<Provider> {
+        if self.archived {
+            return None;
+        }
         if self.gitlab_url.is_some() {
             return Some(Provider::GitLab);
         }
@@ -35,7 +40,12 @@ impl Session {
     }
 
     pub fn key(&self) -> Result<String> {
-        let hash = Sha256::digest(serde_json::to_vec(self)?);
+        // Closing and reopening a request must retain the same checkout and drafts.
+        let identity = Self {
+            archived: false,
+            ..self.clone()
+        };
+        let hash = Sha256::digest(serde_json::to_vec(&identity)?);
         Ok(format!("{hash:x}")[..32].to_owned())
     }
 }
@@ -214,13 +224,15 @@ pub(crate) fn create_session(
     url: Option<&str>,
     base: &str,
     head: &str,
+    archived: Option<bool>,
     checkout_builder: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
-    let session = Session {
+    let mut session = Session {
         source: source.into(),
         gitlab_url: url.map(str::to_owned),
         base: base.into(),
         head: head.into(),
+        archived: archived.unwrap_or(false),
     };
     let library = data_dir()?.join("reviews");
     let key = session.key()?;
@@ -247,9 +259,20 @@ pub(crate) fn create_session(
             return Err(error.into());
         }
     }
-    ensure!(
-        load_review(&folder)? == session,
-        "Cette revue ne correspond pas au dépôt."
-    );
+    let stored = load_review(&folder)?;
+    // An offline import carries no evidence that a request has reopened.
+    if archived.is_none() {
+        session.archived = stored.archived;
+    }
+    if session != stored {
+        let _lock = acquire_review(&folder)?;
+        let mut current = load_review(&folder)?;
+        current.archived = session.archived;
+        ensure!(
+            current == session,
+            "Cette revue ne correspond pas au dépôt."
+        );
+        write_atomic(&folder.join("review.json"), &serde_json::to_vec(&session)?)?;
+    }
     Ok(folder)
 }

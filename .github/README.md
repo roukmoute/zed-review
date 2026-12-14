@@ -55,9 +55,12 @@ tar -xzf zed-review-linux-x86_64.tar.gz
 
 ### Open a review
 
-Launch **Zed Review** to open the library. You can also use the command line. In the examples below, replace `zed-review` with your platform's launcher path from the demo command above. When Zed asks about project trust, review the project before granting trust. Language servers start after you trust the checkout.
+Launch **Zed Review** to open your recent reviews. Starting with 0.4.0, select **GitLab** or **GitHub** in the sidebar, pick a repository and click a merge request or pull request. You can also paste a review link, repository URL or GitLab server address at the top. In the editor, click **Revues** to browse the current repository again.
+
+The [review browser guide](../review/README.md#find-a-review) covers search, filters and archived changes. To use the command line, replace `zed-review` below with your platform's launcher path from the demo command above. When Zed asks about project trust, review the project before granting trust. Language servers start after you trust the checkout.
 
 ```sh
+zed-review --browse
 zed-review .
 zed-review ~/code/my-project --base main --head feature
 zed-review https://github.com/owner/project/pull/42
