@@ -64,7 +64,7 @@ fn repository_root(path: &Path) -> Result<PathBuf> {
         .context("Impossible d’ouvrir ce dossier avec Git.")?;
     ensure!(root.status.success(), "Choisis un dépôt Git local.");
     let root = String::from_utf8(root.stdout)?;
-    Ok(Path::new(root.trim_end_matches('\n')).canonicalize()?)
+    Ok(dunce::canonicalize(root.trim_end_matches(['\r', '\n']))?)
 }
 
 fn git(path: &Path) -> Command {
@@ -459,7 +459,7 @@ mod tests {
         fs::create_dir(&source)?;
         let run = |args: &[&str]| -> Result<()> {
             let output = git(&source)
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_GLOBAL", engine::NULL_DEVICE)
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
                 .args(args)

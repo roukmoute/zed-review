@@ -320,9 +320,8 @@ fn right_hunks(patch: &str) -> Vec<RangeInclusive<u32>> {
 }
 
 fn command() -> Command {
-    let mut command = Command::new("gh");
+    let mut command = crate::engine::api_command("gh");
     command
-        .current_dir("/")
         .args(["api", "--hostname", "github.com"])
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")

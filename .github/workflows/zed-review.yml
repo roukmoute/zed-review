@@ -7,6 +7,16 @@ on:
     branches: [review]
     tags: ['review-v*']
   workflow_dispatch:
+    inputs:
+      packages:
+        description: Platforms to build
+        type: choice
+        options: [all, macos, windows, linux]
+        default: all
+      draft:
+        description: Prepare a draft release when all packages pass
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,9 +47,80 @@ jobs:
           python3 review/tests/smoke.py review-core/target/debug/review-cli
           python3 review/tests/github.py review-core/target/debug/review-cli
 
-  linux:
-    needs: core
+  notices:
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/review-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - name: Generate third-party notices for all target platforms
+        run: |
+          tool=cargo-about-0.8.2-x86_64-unknown-linux-musl
+          curl -fsSL --retry 4 "https://github.com/EmbarkStudios/cargo-about/releases/download/0.8.2/$tool.tar.gz" -o "$RUNNER_TEMP/about.tar.gz"
+          echo "3d0a79ce63391a9aa49504d347af03cb716ce9abe6a12673d005ccdf3d9a03f6  $RUNNER_TEMP/about.tar.gz" | sha256sum --check
+          tar xf "$RUNNER_TEMP/about.tar.gz" -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/$tool:$PATH"
+          cargo metadata --format-version 1 --locked > /dev/null
+          ./script/generate-licenses
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: dependency-notices
+          path: assets/licenses.md
+          if-no-files-found: error
+
+  desktop:
+    needs: notices
+    if: inputs.packages != 'linux'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos, runner: macos-15, arch: aarch64, jobs: 2 }
+          - { os: macos, runner: macos-15-intel, arch: x86_64, jobs: 3 }
+          - { os: windows, runner: windows-2025, arch: x86_64, jobs: 3 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 245
+    env:
+      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+    steps:
+      - name: Enable long paths for Git
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: dependency-notices
+          path: assets
+      - name: Build, ad-hoc sign and test on macOS
+        if: runner.os == 'macOS' && inputs.packages != 'windows'
+        run: |
+          df -h .
+          xcodebuild -version
+          python3 review/build-native.py
+      - name: Build and test on Windows
+        if: runner.os == 'Windows' && inputs.packages != 'macos'
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          python review/build-native.py
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: inputs.packages == 'all' || !inputs.packages || inputs.packages == matrix.os
+        with:
+          name: zed-review-${{ matrix.os }}-${{ matrix.arch }}
+          path: target/zed-review-${{ matrix.os }}-${{ matrix.arch }}.zip*
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  linux:
+    needs: notices
+    if: inputs.packages == 'all' || inputs.packages == 'linux' || !inputs.packages
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -64,10 +145,10 @@ jobs:
             desktop-file-utils libclang-dev libgl1-mesa-dev libgl1-mesa-dri \
             mesa-vulkan-drivers xvfb xauth xdotool dbus-x11
           sudo apt-get clean
-      - name: Include dependency licenses
-        run: |
-          cargo install cargo-about --version 0.8.2 --locked
-          ./script/generate-licenses
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: dependency-notices
+          path: assets
       - name: Build and package the editor
         run: ./review/build
       - name: Test the built editor
@@ -103,22 +184,35 @@ jobs:
           compression-level: 0
 
   release:
-    needs: linux
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/review-v')
+    needs: [core, linux, desktop]
+    if: startsWith(github.ref, 'refs/tags/review-v') || (inputs.draft && inputs.packages == 'all' && github.ref == 'refs/heads/review')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
-          name: zed-review-linux-x86_64
-      - name: Publish this tag's tested Linux package
+          pattern: zed-review-*
+          merge-multiple: true
+          path: dist
+      - name: Verify and upload all four tested packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check zed-review-linux-x86_64.tar.gz.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Zed Review ${GITHUB_REF_NAME#review-v}" \
-            --notes 'Linux x86_64. Verify the SHA256 checksum, extract the archive and run `./zed-review/install`. The source for this build is attached below.' \
-            zed-review-linux-x86_64.tar.gz zed-review-linux-x86_64.tar.gz.sha256
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("review-core/Cargo.toml","rb"))["package"]["version"])')
+          cd dist
+          for package in linux-x86_64.tar.gz macos-{aarch64,x86_64}.zip windows-x86_64.zip; do
+            sha256sum --check "zed-review-$package.sha256"
+          done
+          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+            args=("v$version" --target "$GITHUB_SHA" --draft)
+          else
+            test "$GITHUB_REF_NAME" = "review-v$version"
+            args=("$GITHUB_REF_NAME" --verify-tag)
+          fi
+          gh release create "${args[@]}" --repo "$GITHUB_REPOSITORY" --title "Zed Review $version" \
+            --notes 'Linux x86_64, Windows x64, macOS Apple Silicon and Intel. See the project README for installation and signature information.' zed-review-*

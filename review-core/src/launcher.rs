@@ -6,9 +6,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-const HELP: &str = "Zed Review · independent code review for Linux
+const HELP: &str = "Zed Review · independent code review for Git, GitHub and GitLab
 
   zed-review                              Open the library
   zed-review PATH [--base REF] [--head REF]
@@ -206,9 +205,14 @@ fn first_file(review: &Review) -> Result<Option<OsString>> {
 
 pub(crate) fn open(folder: &Path) -> Result<()> {
     let review = Review::load(folder)?;
+    // LaunchServices reopens the library and drops the custom profile when
+    // asked to open the outer .app. Start the bundled editor directly instead.
+    #[cfg(target_os = "macos")]
+    let cli = std::env::current_exe()?;
+    #[cfg(not(target_os = "macos"))]
     let cli = std::env::var_os("ZED_REVIEW_CLI").context("Utilise le lanceur zed-review.")?;
     let profile = std::env::var_os("ZED_REVIEW_PROFILE").context("Profil Zed Review absent.")?;
-    let mut command = Command::new(cli);
+    let mut command = engine::command(cli);
     command
         .env("ZED_REVIEW_DATA", engine::data_dir()?)
         .arg("--user-data-dir")
@@ -217,6 +221,14 @@ pub(crate) fn open(folder: &Path) -> Result<()> {
     if let Some(file) = first_file(&review)? {
         command.arg(file);
     }
+    #[cfg(target_os = "macos")]
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Échec du lancement de Zed Review.")?;
+    #[cfg(not(target_os = "macos"))]
     ensure!(
         command.status()?.success(),
         "Échec du lancement de Zed Review."
@@ -230,7 +242,7 @@ pub(crate) fn demo() -> Result<PathBuf> {
     let git = |args: &[&str]| -> Result<String> {
         let result = engine::git(repo)
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", engine::NULL_DEVICE)
             .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
             .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
             .args([

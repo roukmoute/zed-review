@@ -13,7 +13,7 @@ use language::{
     LspAdapterDelegate, Toolchain,
 };
 use lsp::{LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerName};
-use util::ResultExt;
+use util::{ResultExt, paths::SanitizedPath};
 
 const NAME: &str = "zed-review";
 const DATA: &str = "ZED_REVIEW_DATA";
@@ -80,6 +80,7 @@ pub(super) fn for_server(name: &LanguageServerName) -> Option<&'static ZedReview
 
 impl ZedReview {
     pub(super) fn accepts(&self, root: &Path) -> bool {
+        let root = SanitizedPath::new(root).as_path();
         let Some(folder) = root.parent() else {
             return false;
         };
@@ -89,10 +90,15 @@ impl ZedReview {
                 bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit)
             })
             && self.data.canonicalize().is_ok_and(|data| {
-                let reviews = data.join("reviews");
-                folder.parent() == Some(reviews.as_path()) && !self.executable.starts_with(&reviews)
+                let reviews = SanitizedPath::new(&data).as_path().join("reviews");
+                folder.parent() == Some(reviews.as_path())
+                    && !SanitizedPath::new(&self.executable)
+                        .as_path()
+                        .starts_with(&reviews)
             })
-            && root.canonicalize().is_ok_and(|path| path == root)
+            && root
+                .canonicalize()
+                .is_ok_and(|path| SanitizedPath::new(&path).as_path() == root)
             && root.is_dir()
             && ["review.json", "zed.json"].iter().all(|file| {
                 folder

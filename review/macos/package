@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Build a relocatable Zed Review.app from the three native macOS executables."""
+
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+ROOT = Path(__file__).resolve().parents[2]
+NAME = "Zed Review"
+IDENTIFIER = "io.github.roukmoute.ZedReview"
+EXECUTABLES = ("zed-review", "zed", "cli")
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def icon(stage, resources):
+    icons = stage / "Review.iconset"
+    icons.mkdir()
+    for size in (16, 32, 128, 256, 512):
+        for scale, suffix in ((1, ""), (2, "@2x")):
+            path = icons / f"icon_{size}x{size}{suffix}.png"
+            pixels = str(size * scale)
+            run("sips", "-z", pixels, pixels, ROOT / "review/app-icon.png",
+                "--out", path, stdout=subprocess.DEVNULL)
+    run("iconutil", "-c", "icns", "-o", resources / "Review.icns", icons)
+
+
+def metadata(contents, version):
+    info = {
+        "CFBundleName": NAME,
+        "CFBundleDisplayName": NAME,
+        "CFBundleIdentifier": IDENTIFIER,
+        "CFBundleExecutable": "zed-review",
+        "CFBundlePackageType": "APPL",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleVersion": version,
+        "CFBundleShortVersionString": version,
+        "CFBundleIconFile": "Review.icns",
+        "CFBundleDevelopmentRegion": "fr",
+        "CFBundleSupportedPlatforms": ["MacOSX"],
+        "LSMinimumSystemVersion": "12.0",
+        "NSHighResolutionCapable": True,
+    }
+    # Reuse the editor's privacy prompts without claiming the stock editor's
+    # file associations or URL schemes.
+    prompts = (ROOT / "crates/zed/resources/info/Permissions.plist").read_text()
+    info.update(plistlib.loads(f"<plist version='1.0'><dict>{prompts}</dict></plist>".encode()))
+    path = contents / "Info.plist"
+    path.write_bytes(plistlib.dumps(info))
+    run("plutil", "-lint", path)
+
+
+def resources(destination):
+    shutil.copy(ROOT / "review/settings.json", destination)
+    notices = destination / "notices"
+    notices.mkdir()
+    for filename in ("LICENSE-GPL", "LICENSE-APACHE", "review-core/assets/Inter-LICENSE.txt"):
+        shutil.copy(ROOT / filename, notices)
+    shutil.copytree(ROOT / "review-core/assets/egui-fonts", notices / "egui-fonts")
+    for filename in ("fonts/ibm-plex-sans/license.txt", "fonts/lilex/OFL.txt",
+                     "icons/LICENSES", "themes/LICENSES", "licenses.md"):
+        target = notices / filename
+        target.parent.mkdir(exist_ok=True, parents=True)
+        shutil.copy(ROOT / "assets" / filename, target)
+    (destination / "SOURCE").write_text("https://github.com/roukmoute/zed-review\n")
+
+
+def verify(app, stage, version):
+    run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
+    home = stage / "Test Home"
+    home.mkdir()
+    env = dict(os.environ, HOME=str(home), ZED_REVIEW_DATA=str(home / "Review Data"),
+               ZED_REVIEW_PROFILE=str(home / "Editor Profile"), GIT_ALLOW_PROTOCOL="file")
+    binary = app / "Contents/MacOS/zed-review"
+
+    def review(*args):
+        return run(binary, *args, cwd=home, env=env, text=True, timeout=90,
+                   stdout=subprocess.PIPE).stdout.strip()
+
+    if review("--version") != f"{NAME} {version}":
+        raise SystemExit("Packaged version mismatch.")
+    folder = Path(review("--demo", "--prepare-only"))
+    expected = (home / "Review Data/reviews").resolve()
+    if folder.parent != expected or not (folder / "checkout/invoice.js").is_file():
+        raise SystemExit("Demo did not open in the isolated review library.")
+    if folder.name not in review("--list") or not review("--export", folder.name):
+        raise SystemExit("Packaged review library failed the demo check.")
+    if Path(review("--open", folder.name, "--prepare-only")) != folder:
+        raise SystemExit("Packaged review could not reopen the saved demo.")
+
+
+def package(bin_dir, output):
+    if platform.system() != "Darwin":
+        raise SystemExit("Run this packaging step on macOS.")
+    binaries = bin_dir.resolve()
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    architectures = {
+        subprocess.check_output(["lipo", "-archs", binaries / name], text=True).strip()
+        for name in EXECUTABLES
+    }
+    if architectures not in ({"arm64"}, {"x86_64"}):
+        raise SystemExit(f"Expected matching arm64 or x86_64 executables, found {architectures}.")
+    arch = "aarch64" if "arm64" in architectures else "x86_64"
+    manifest = (ROOT / "review-core/Cargo.toml").read_text()
+    version = re.search(r'^version = "([0-9]+\.[0-9]+\.[0-9]+)"$', manifest, re.M)
+    if not version:
+        raise SystemExit("Expected a numeric Zed Review release version.")
+    with tempfile.TemporaryDirectory(dir=output) as location:
+        stage = Path(location)
+        app = stage / f"{NAME}.app"
+        contents = app / "Contents"
+        executables = contents / "MacOS"
+        assets = contents / "Resources"
+        executables.mkdir(parents=True)
+        assets.mkdir()
+        metadata(contents, version[1])
+        icon(stage, assets)
+        resources(assets)
+        for name in EXECUTABLES:
+            target = executables / name
+            shutil.copy(binaries / name, target)
+            target.chmod(0o755)
+            run("strip", "-x", target)
+            if name != "zed-review":
+                run("codesign", "--force", "--sign", "-", "--timestamp=none",
+                    "--identifier", f"{IDENTIFIER}.{name}", target)
+        run("codesign", "--force", "--sign", "-", "--timestamp=none", app)
+        archive = stage / f"zed-review-macos-{arch}.zip"
+        run("ditto", "-c", "-k", "--keepParent", app, archive)
+        extracted = stage / "Extracted"
+        run("ditto", "-x", "-k", archive, extracted)
+        verify(extracted / app.name, stage, version[1])
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        checksum = stage / f"{archive.name}.sha256"
+        checksum.write_text(f"{digest.hexdigest()}  {archive.name}\n")
+        archive.replace(output / archive.name)
+        checksum.replace(output / checksum.name)
+        print(f"Verified {output / archive.name}")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
+    parser.add_argument("--output", type=Path, default=ROOT / "target")
+    package(**vars(parser.parse_args()))

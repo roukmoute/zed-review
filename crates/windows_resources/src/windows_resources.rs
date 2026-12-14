@@ -44,7 +44,7 @@ const MANIFEST_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/resources/mani
 pub fn compile(manifest: bool) -> Result<(), Box<dyn std::error::Error>> {
     let channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
     let (icon_filename, product_name) = match channel {
-        "stable" => ("app-icon.ico", "Zed"),
+        "stable" => ("../../../../review/windows/app-icon.ico", "Zed Review"),
         "preview" => ("app-icon-preview.ico", "Zed Preview"),
         "nightly" => ("app-icon-nightly.ico", "Zed Nightly"),
         _ => ("app-icon-dev.ico", "Zed Dev"),
@@ -100,7 +100,7 @@ BEGIN
             VALUE "FileVersion", "{pkg_version}\0"
             VALUE "ProductName", "{product_name}\0"
             VALUE "ProductVersion", "{product_version}\0"
-            VALUE "CompanyName", "Zed Industries, Inc.\0"
+            VALUE "CompanyName", "Zed Review contributors\0"
             VALUE "LegalCopyright", "Copyright 2022 - 2025 Zed Industries, Inc.\0"
         END
     END

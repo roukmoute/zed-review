@@ -241,7 +241,7 @@ pub(super) fn count(number: usize) -> String {
     format!("{number} commentaire{}", if number > 1 { "s" } else { "" })
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::{Proposal, launcher, source};

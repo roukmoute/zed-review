@@ -65,6 +65,10 @@ impl Review {
             .strip_prefix(self.folder.join("checkout"))
             .ok()?
             .to_str()?;
+        #[cfg(windows)]
+        let relative = path.replace('\\', "/");
+        #[cfg(windows)]
+        let path = relative.as_str();
         super::source_path(path).then(|| path.to_owned())
     }
 
@@ -741,9 +745,11 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
 pub fn serve(root: &Path) -> Result<()> {
     // Drop project-local and relative PATH entries before starting any
     // helper. This is a fresh, still single-threaded --zed-lsp process.
+    let root = dunce::simplified(root);
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let outside = std::env::split_paths(&path)
-        .filter(|p| p.is_absolute() && p.canonicalize().is_ok_and(|dir| !dir.starts_with(root)));
+    let outside = std::env::split_paths(&path).filter(|p| {
+        p.is_absolute() && dunce::canonicalize(p).is_ok_and(|dir| !dir.starts_with(root))
+    });
     unsafe { std::env::set_var("PATH", std::env::join_paths(outside)?) };
     let (connection, threads) = Connection::stdio();
     run(&connection, root)?;
@@ -770,7 +776,9 @@ mod tests {
 
     #[test]
     fn zed_can_escape_path_brackets_and_spaces() {
-        let file = document(&json!({"textDocument": {"uri":"file:///pages/%5Bid%5D%20test.tsx"}}));
-        assert_eq!(file, Some(uri(Path::new("/pages/[id] test.tsx"))));
+        let path = std::env::temp_dir().join("pages/[id] test.tsx");
+        let escaped = uri(&path).replace('[', "%5B").replace(']', "%5D");
+        let file = document(&json!({"textDocument": {"uri": escaped}}));
+        assert_eq!(file, Some(uri(&path)));
     }
 }

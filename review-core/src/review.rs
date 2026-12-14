@@ -22,8 +22,6 @@ use source::Provider;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -81,6 +79,7 @@ impl Handoff {
     fn save(&self, folder: &Path) -> Result<()> {
         engine::write_atomic(&folder.join(STORE), &serde_json::to_vec(self)?)?;
         // Make the rename durable before handing a request to the remote CLI.
+        #[cfg(unix)]
         fs::File::open(folder)?.sync_all()?;
         Ok(())
     }
@@ -101,6 +100,14 @@ struct Location {
 }
 
 fn source_path(path: &str) -> bool {
+    #[cfg(windows)]
+    if path.contains(['\\', ':'])
+        || path
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(".git") || part.ends_with(['.', ' ']))
+    {
+        return false;
+    }
     !path.chars().any(char::is_control)
         && path
             .split('/')
@@ -111,7 +118,7 @@ fn tracked_source(root: &Path, path: &str) -> bool {
     let file = root.join(path);
     source_path(path)
         && regular_under(root, &file)
-        && file.metadata().is_ok_and(|m| m.nlink() == 1)
+        && engine::single_link(&file).unwrap_or(false)
         && engine::git(root)
             .args(["--literal-pathspecs", "ls-files", "-z", "--", path])
             .stdin(Stdio::null())
@@ -279,7 +286,7 @@ impl Draft {
     fn read_editor(&self) -> Result<String> {
         ensure!(
             regular_under(self.editor.parent().unwrap(), &self.editor)
-                && self.editor.metadata()?.nlink() == 1,
+                && engine::single_link(&self.editor)?,
             "Le fichier du brouillon doit être un fichier local sans lien."
         );
         Ok(editor_body(&fs::read_to_string(&self.editor)?))
@@ -545,7 +552,7 @@ impl Review {
         );
         // Two independent comments can have the same location and wording.
         let mut nonce = [0; 16];
-        fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
+        getrandom::fill(&mut nonce).context("Impossible de créer l’identifiant du brouillon.")?;
         current.manual_draft(&Manual {
             id: format!("manual-{:032x}", u128::from_le_bytes(nonce)),
             path: path.into(),
@@ -802,17 +809,17 @@ pub fn run_command(args: &[std::ffi::OsString]) -> Option<Result<()>> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::os::unix::fs::symlink;
 
     #[test]
     fn manual_anchors_require_literal_tracked_paths_and_valid_source_text() -> Result<()> {
         let temp = tempfile::tempdir()?;
-        let root = temp.path().canonicalize()?;
+        let root = dunce::canonicalize(temp.path())?;
         let path = "Facture (test) [id].php";
         fs::write(root.join(path), "première\n  🐝\n")?;
         fs::write(root.join("binary"), b"a\0b")?;
         fs::write(root.join("invalid"), [0xff])?;
-        symlink(root.join(path), root.join("alias"))?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join(path), root.join("alias"))?;
         assert!(engine::git(&root).args(["init", "-q"]).status()?.success());
         assert!(
             engine::git(&root)
@@ -825,6 +832,7 @@ mod tests {
         for invalid in ["binary", "invalid", "alias"] {
             assert!(Location::at(&root, invalid, 1, 1).is_none());
         }
+        #[cfg(unix)]
         fs::write(root.join("*"), "not tracked")?;
         assert!(!tracked_source(&root, "*"));
         assert!(!tracked_source(&root, "alias"));
@@ -834,6 +842,21 @@ mod tests {
             assert!(!source_path(invalid));
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_anchors_require_relative_git_paths() {
+        assert!(source_path("src/features/[id].ts"));
+        for invalid in [
+            r"..\other",
+            "C:/file",
+            "src/file:stream",
+            ".GIT/config",
+            "dir/name.",
+        ] {
+            assert!(!source_path(invalid));
+        }
     }
 
     #[test]

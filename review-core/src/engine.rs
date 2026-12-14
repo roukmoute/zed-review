@@ -4,9 +4,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::{fs::OpenOptionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(crate) struct Session {
@@ -33,8 +40,33 @@ impl Session {
     }
 }
 
+pub(crate) const NULL_DEVICE: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg(unix)]
+    {
+        Command::new(program)
+    }
+    #[cfg(windows)]
+    {
+        let mut command = Command::new(program);
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        command
+    }
+}
+
+pub(super) fn api_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = command(program);
+    // Keep host credentials independent of the reviewed repository's config.
+    #[cfg(unix)]
+    command.current_dir("/");
+    #[cfg(windows)]
+    command.current_dir(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()));
+    command
+}
+
 pub(crate) fn git(repo: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = command("git");
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -47,7 +79,7 @@ pub(crate) fn git(repo: &Path) -> Command {
     }
     command
         .arg("-C")
-        .arg(repo)
+        .arg(dunce::simplified(repo))
         .args(["-c", "core.hooksPath=/dev/null"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
@@ -64,13 +96,13 @@ pub(crate) fn data_dir() -> Result<PathBuf> {
         "ZED_REVIEW_DATA doit être un chemin absolu."
     );
     let reviews = path.join("reviews");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&reviews)?;
-    let path = path.canonicalize()?;
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.recursive(true).create(&reviews)?;
+    let path = dunce::canonicalize(path)?;
     ensure!(
-        reviews.canonicalize()? == path.join("reviews"),
+        dunce::canonicalize(reviews)? == path.join("reviews"),
         "Bibliothèque invalide."
     );
     Ok(path)
@@ -80,41 +112,76 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("Dossier manquant")?)?;
     file.write_all(contents)?;
     file.as_file().sync_all()?;
+    // Windows cannot flush a directory handle. Flush the renamed file while
+    // we still hold the writable handle, before recording a remote operation.
+    #[cfg(windows)]
+    file.persist(path)?.sync_all()?;
+    #[cfg(unix)]
     file.persist(path)?;
     Ok(())
 }
 
+pub(super) fn single_link(path: &Path) -> std::io::Result<bool> {
+    #[cfg(unix)]
+    {
+        Ok(path.symlink_metadata()?.nlink() == 1)
+    }
+
+    #[cfg(windows)]
+    {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        ordinary_file(&file)
+    }
+}
+
+#[cfg(windows)]
+fn ordinary_file(file: &File) -> std::io::Result<bool> {
+    let info = winapi_util::file::information(file)?;
+    Ok(file.metadata()?.is_file()
+        && info.file_attributes() & u64::from(FILE_ATTRIBUTE_REPARSE_POINT) == 0
+        && info.number_of_links() == 1)
+}
+
 pub(crate) fn regular_under(root: &Path, path: &Path) -> bool {
     path.starts_with(root)
-        && path.canonicalize().is_ok_and(|p| p == path)
+        && dunce::canonicalize(path).is_ok_and(|p| p == path)
         && path.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 pub(crate) fn acquire_review(folder: &Path) -> Result<File> {
     ensure!(
         folder.parent() == Some(data_dir()?.join("reviews").as_path())
-            && folder.canonicalize()? == folder,
+            && dunce::canonicalize(folder)? == folder,
         "Répertoire de revue invalide."
     );
     let path = folder.join("operation.lock");
-    let file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    // Without FILE_SHARE_DELETE the file cannot be replaced while locked.
+    #[cfg(windows)]
+    options
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(&path)?;
     file.try_lock()
         .context("Une opération est déjà en cours sur cette revue.")?;
-    let locked = file.metadata()?;
-    let current = path.symlink_metadata()?;
-    ensure!(
+    #[cfg(unix)]
+    let valid = {
+        let locked = file.metadata()?;
+        let current = path.symlink_metadata()?;
         locked.is_file()
             && locked.nlink() == 1
             && locked.ino() == current.ino()
-            && locked.dev() == current.dev(),
-        "Verrou de revue invalide."
-    );
+            && locked.dev() == current.dev()
+    };
+    #[cfg(windows)]
+    let valid = ordinary_file(&file)? && regular_under(folder, &path);
+    ensure!(valid, "Verrou de revue invalide.");
     Ok(file)
 }
 
@@ -125,7 +192,7 @@ pub(crate) fn load_review(folder: &Path) -> Result<Session> {
     let checkout = folder.join("checkout");
     ensure!(
         folder == data_dir()?.join("reviews").join(session.key()?)
-            && checkout.canonicalize()? == checkout
+            && dunce::canonicalize(&checkout)? == checkout
             && checkout.is_dir()
             && [&session.base, &session.head]
                 .iter()

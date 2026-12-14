@@ -24108,13 +24108,15 @@ dependencies = [
 
 [[package]]
 name = "zed-review-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
  "dirs",
+ "dunce",
  "eframe",
  "egui_commonmark",
+ "getrandom 0.3.4",
  "libc",
  "lsp-server",
  "pulldown-cmark 0.13.6",
@@ -24124,6 +24126,8 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "url",
+ "winapi-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

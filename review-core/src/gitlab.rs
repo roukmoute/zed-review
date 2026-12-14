@@ -120,10 +120,8 @@ impl<'a> MergeRequest<'a> {
 
     fn command(&self) -> Command {
         let host = &self.url[Position::BeforeHost..Position::AfterPort];
-        let mut cmd = Command::new(self.glab);
-        // Avoid repository-local glab configuration and Git remote inference.
-        cmd.current_dir("/")
-            .arg("api")
+        let mut cmd = crate::engine::api_command(self.glab);
+        cmd.arg("api")
             .env("GITLAB_HOST", host)
             .env("GLAB_SEND_TELEMETRY", "false")
             .env("GLAB_NO_UPDATE_NOTIFIER", "1")
@@ -702,8 +700,8 @@ fn anchor(diff: &str, start: u32, end: u32) -> Option<(u32, Option<u32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     #[test]
     fn suggestions_quote_the_snapshot_around_the_first_changed_line() {
@@ -784,6 +782,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn decisions_check_permissions_refs_and_the_current_reviewers_vote() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -913,6 +912,7 @@ cat "$dir/response"
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn edits_address_only_the_authors_published_note() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1063,6 +1063,7 @@ esac
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn publication_checks_identity_and_refs_before_marking_or_sending() -> Result<()> {
         let dir = tempfile::tempdir()?;

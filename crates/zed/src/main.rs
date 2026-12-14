@@ -392,7 +392,10 @@ fn main() {
         #[cfg(target_os = "macos")]
         {
             use zed::mac_only_instance::*;
-            ensure_only_instance() != IsOnlyInstance::Yes
+            // Review windows start directly with their own profile and paths.
+            // Neither the stock Zed port nor LaunchServices can route them.
+            std::env::var_os("ZED_REVIEW_DATA").is_none()
+                && ensure_only_instance() != IsOnlyInstance::Yes
         }
     };
     if failed_single_instance_check {
