@@ -1,6 +1,137 @@
 use super::*;
 
+const ZED_REVIEW_ADD: &str = "zed-review.add";
+const ZED_REVIEW_SUBMIT: &str = "zed-review.submit";
+
 impl Editor {
+    fn zed_review_server(&self, command: &str, cx: &App) -> Option<LanguageServerId> {
+        let buffer = self.buffer.read(cx).as_singleton()?;
+        let buffer = buffer.read(cx);
+        let store = self.project()?.read(cx).lsp_store();
+        let store = store.read(cx);
+        store
+            .language_server_ids_for_opened_buffer(buffer.remote_id())?
+            .iter()
+            .copied()
+            .find(|id| {
+                let Some(capabilities) = store.lsp_server_capabilities.get(id) else {
+                    return false;
+                };
+                capabilities
+                    .experimental
+                    .as_ref()
+                    .is_some_and(|flags| flags["zedReviewGutter"] == true)
+                    && capabilities
+                        .execute_command_provider
+                        .as_ref()
+                        .is_some_and(|provider| {
+                            provider.commands.iter().any(|name| name == command)
+                        })
+                    && store
+                        .language_server_adapter_for_id(*id)
+                        .is_some_and(|adapter| adapter.name.0 == "zed-review")
+            })
+    }
+
+    pub fn supports_zed_review_submission(&self, cx: &App) -> bool {
+        self.zed_review_server(ZED_REVIEW_SUBMIT, cx).is_some()
+    }
+
+    pub fn open_zed_review_submission(&self, cx: &mut App) {
+        let Some(server) = self.zed_review_server(ZED_REVIEW_SUBMIT, cx) else {
+            return;
+        };
+        if let Some(project) = self.project() {
+            let store = project.read(cx).lsp_store();
+            store
+                .update(cx, |store, cx| {
+                    store.execute_lsp_command(server, ZED_REVIEW_SUBMIT.into(), Vec::new(), cx)
+                })
+                .detach_and_log_err(cx);
+        }
+    }
+
+    pub(super) fn zed_review_gutter_server(&self, cx: &App) -> Option<LanguageServerId> {
+        let server_id = self.zed_review_server(ZED_REVIEW_ADD, cx)?;
+        let buffer = self.buffer.read(cx).as_singleton()?;
+        let buffer = buffer.read(cx);
+        let path = buffer.file()?.path().as_unix_str();
+        (!path
+            .split('/')
+            .any(|part| matches!(part, ".git")))
+        .then_some(server_id)
+    }
+
+    pub(super) fn add_zed_review(&mut self, origin: u32, row: u32, cx: &mut Context<Self>) {
+        let Some(server_id) = self.zed_review_gutter_server(cx) else {
+            return;
+        };
+        let Some(project) = self.project().cloned() else {
+            return;
+        };
+        let Some(buffer) = self.buffer.read(cx).as_singleton() else {
+            return;
+        };
+        let last = buffer.read(cx).max_point();
+        if buffer.read(cx).is_dirty() || Point::new(origin.max(row), 0) >= last {
+            return;
+        }
+        let range = if origin == row {
+            let snapshot = self.display_snapshot(cx);
+            self.selections
+                .all_adjusted(&snapshot)
+                .into_iter()
+                .find_map(|selection| {
+                    let multibuffer = self.buffer.read(cx);
+                    let (_, start) = multibuffer.text_anchor_for_position(selection.start, cx)?;
+                    let (_, end) = multibuffer.text_anchor_for_position(selection.end, cx)?;
+                    let start = text::ToPoint::to_point(&start, buffer.read(cx));
+                    let end = text::ToPoint::to_point(&end, buffer.read(cx));
+                    (start != end
+                        && start.row <= row
+                        && (row < end.row || (row == end.row && end.column > 0)))
+                        .then_some(start..end)
+                })
+                .unwrap_or_else(|| Point::new(row, 0)..Point::new(row, 0))
+        } else {
+            // The LSP end is exclusive. Include an empty final line, and
+            // clip at EOF when the file has no trailing newline.
+            let first = Point::new(origin.min(row), 0);
+            let end = Point::new(origin.max(row).saturating_add(1), 0).min(last);
+            first..end
+        };
+
+        // Ask for the current review id and file URI only on click. The server
+        // checks that this is a tracked source file in a valid review.
+        let store = project.read(cx).lsp_store();
+        let range =
+            buffer.read(cx).anchor_before(range.start)..buffer.read(cx).anchor_before(range.end);
+        let actions = store.update(cx, |store, cx| {
+            store.code_actions_for_server(buffer, range, server_id, cx)
+        });
+        cx.spawn(async move |_, cx| {
+            let Some(arguments) = actions.await?.into_iter().find_map(|action| {
+                let command = action.lsp_action.command()?;
+                if action.server_id != server_id || command.command != ZED_REVIEW_ADD {
+                    return None;
+                }
+                command
+                    .arguments
+                    .clone()
+                    .filter(|arguments| arguments.len() == 4)
+            }) else {
+                return Ok::<(), anyhow::Error>(());
+            };
+            store
+                .update(cx, |store, cx| {
+                    store.execute_lsp_command(server_id, ZED_REVIEW_ADD.into(), arguments, cx)
+                })
+                .await?;
+            Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
     /// Toggles an action selection menu for the latest selection.
     /// May show LSP code actions, code lens' command, runnables and potentially more entities applicable as actions.
     /// Previous menu toggled with this method will be closed.

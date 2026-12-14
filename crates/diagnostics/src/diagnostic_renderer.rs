@@ -40,7 +40,13 @@ impl DiagnosticRenderer {
             let mut markdown = Self::markdown(&entry.diagnostic);
             if entry.diagnostic.is_primary {
                 let diagnostic = &primary.diagnostic;
-                append_source_and_code(&mut markdown, diagnostic);
+                let review = (diagnostics_editor.is_none()
+                    && diagnostic.source.as_deref() == Some("Zed Review"))
+                .then(|| ReviewActions::from_diagnostic(diagnostic))
+                .flatten();
+                if review.is_none() {
+                    append_source_and_code(&mut markdown, diagnostic);
+                }
 
                 for (ix, entry) in diagnostic_group.iter().enumerate() {
                     if entry.range.start.row.abs_diff(primary.range.start.row) >= 5 {
@@ -54,6 +60,7 @@ impl DiagnosticRenderer {
 
                 results.push(DiagnosticBlock {
                     initial_range: primary.range.clone(),
+                    review,
                     severity: primary.diagnostic.severity,
                     diagnostics_editor: diagnostics_editor.clone(),
                     copy_message: primary.diagnostic.message.as_shared_string().clone(),
@@ -69,6 +76,7 @@ impl DiagnosticRenderer {
                 ));
                 results.push(DiagnosticBlock {
                     initial_range: entry.range.clone(),
+                    review: None,
                     severity: entry.diagnostic.severity,
                     diagnostics_editor: diagnostics_editor.clone(),
                     copy_message: entry.diagnostic.message.as_shared_string().clone(),
@@ -156,8 +164,26 @@ impl editor::DiagnosticRenderer for DiagnosticRenderer {
                             .anchor_after(block.initial_range.start),
                     ),
                     height: Some(1),
-                    style: BlockStyle::Flex,
-                    render: Arc::new(move |bcx| block.render_block(editor.clone(), bcx)),
+                    style: if block.review.is_some() {
+                        BlockStyle::Sticky
+                    } else {
+                        BlockStyle::Flex
+                    },
+                    render: Arc::new(move |bcx| {
+                        let card = block.render_block(editor.clone(), bcx);
+                        if let Some(review) = &block.review {
+                            div()
+                                .id(("zed-review", review.group_id))
+                                .w_full()
+                                .pl(bcx.margins.gutter.full_width())
+                                .pr(bcx.margins.extended_right)
+                                .py_1()
+                                .child(card)
+                                .into_any_element()
+                        } else {
+                            card
+                        }
+                    }),
                     priority: 1,
                 }
             })
@@ -196,7 +222,98 @@ impl editor::DiagnosticRenderer for DiagnosticRenderer {
 }
 
 #[derive(Clone)]
+struct ReviewActions {
+    group_id: usize,
+    arguments: Vec<serde_json::Value>,
+    available: bool,
+    editable: bool,
+    published: bool,
+    modified: bool,
+}
+
+impl ReviewActions {
+    fn from_diagnostic(diagnostic: &Diagnostic) -> Option<Self> {
+        let data = diagnostic.data.as_ref()?;
+        Some(Self {
+            group_id: diagnostic.group_id,
+            arguments: vec![
+                data.get("runId")?.as_str()?.into(),
+                data.get("draftId")?.as_str()?.into(),
+                false.into(),
+            ],
+            available: data.get("available")?.as_bool()?,
+            editable: data["editable"] == true,
+            published: data["published"] == true,
+            modified: data["modified"] == true,
+        })
+    }
+
+    fn buttons(&self, editor: WeakEntity<Editor>) -> impl IntoElement {
+        let action = |command: &'static str, icon, title: &'static str| {
+            let editor = editor.clone();
+            let arguments = self.arguments.clone();
+            IconButton::new((command, self.group_id), icon)
+                .icon_size(IconSize::Small)
+                .tooltip(ui::Tooltip::text(title))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let Some(editor) = editor.upgrade() else {
+                        return;
+                    };
+                    let editor = editor.read(cx);
+                    let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
+                        return;
+                    };
+                    let Some(project) = editor.project() else {
+                        return;
+                    };
+                    let project = project.read(cx);
+                    let name = lsp::LanguageServerName::new_static("zed-review");
+                    let Some(server) =
+                        project.language_server_id_for_name(buffer.read(cx), &name, cx)
+                    else {
+                        return;
+                    };
+                    project
+                        .lsp_store()
+                        .update(cx, |store, cx| {
+                            store.execute_lsp_command(server, command.into(), arguments.clone(), cx)
+                        })
+                        .detach_and_log_err(cx);
+                })
+        };
+        h_flex()
+            .when(self.editable, |row| {
+                row.child(action(
+                    "zed-review.edit",
+                    IconName::Pencil,
+                    if self.published {
+                        "Modifier le commentaire publié"
+                    } else {
+                        "Modifier le brouillon"
+                    },
+                ))
+            })
+            .when(self.available, |row| {
+                row.child(action(
+                    "zed-review.publish",
+                    IconName::Send,
+                    "Publier immédiatement ce commentaire sur GitLab",
+                ))
+            })
+            .when(self.published && self.modified, |row| {
+                row.child(action(
+                    "zed-review.update",
+                    IconName::Send,
+                    "Mettre à jour le commentaire sur GitLab",
+                ))
+            })
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct DiagnosticBlock {
+    review: Option<ReviewActions>,
     pub(crate) initial_range: Range<Point>,
     pub(crate) severity: DiagnosticSeverity,
     pub(crate) markdown: Entity<Markdown>,
@@ -212,6 +329,12 @@ impl DiagnosticBlock {
         let max_width = bcx.em_width * 120.;
 
         let (background_color, border_color) = match self.severity {
+            _ if self.review.as_ref().is_some_and(|r| r.modified) => {
+                (status_colors.info.opacity(0.10), status_colors.info)
+            }
+            _ if self.review.as_ref().is_some_and(|r| r.published) => {
+                (status_colors.success.opacity(0.10), status_colors.success)
+            }
             DiagnosticSeverity::ERROR => (status_colors.error_background, status_colors.error),
             DiagnosticSeverity::WARNING => {
                 (status_colors.warning_background, status_colors.warning)
@@ -224,6 +347,10 @@ impl DiagnosticBlock {
         let editor_line_height = (settings.line_height() * settings.buffer_font_size(cx)).round();
         let line_height = editor_line_height;
         let diagnostics_editor = self.diagnostics_editor.clone();
+        let buttons = self
+            .review
+            .as_ref()
+            .map(|review| review.buttons(editor.clone()).into_any_element());
 
         let copy_button_id = format!(
             "copy-diagnostic-{}-{}-{}-{}",
@@ -235,6 +362,9 @@ impl DiagnosticBlock {
 
         h_flex()
             .max_w(max_width)
+            .when(self.review.is_some(), |card| {
+                card.w_full().py_1().rounded_sm()
+            })
             .pl_1p5()
             .pr_0p5()
             .items_start()
@@ -265,6 +395,7 @@ impl DiagnosticBlock {
                     }),
                 ),
             )
+            .children(buttons)
             .child(
                 CopyButton::new(copy_button_id, self.copy_message.clone())
                     .tooltip_label("Copy Diagnostic"),

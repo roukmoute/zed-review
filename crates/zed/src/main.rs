@@ -220,6 +220,18 @@ fn main() {
     #[cfg(unix)]
     util::prevent_root_execution();
 
+    // Zed Review's local review server and draft editor run in isolated instances
+    // of this executable. Handle their stdio before the normal Zed startup.
+    let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(result) = zed_review_core::run_command(&arguments) {
+        if let Err(error) = result {
+            eprintln!("Zed Review · {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    project::lsp_store::capture_zed_review_launcher();
+
     let args = Args::parse();
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass

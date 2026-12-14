@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Zed Review</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#141e2e"/>
+  <path d="M17 13h30c4 0 7 3 7 7v17c0 4-3 7-7 7H32L19 54V44h-2c-4 0-7-3-7-7V20c0-4 3-7 7-7Z" fill="#79e3bc"/>
+  <path d="M24 22 18 28 24 34 M29 34 34 22 M38 29 42 33 48 24" stroke="#141e2e" stroke-width="4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

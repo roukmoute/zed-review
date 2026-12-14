@@ -2687,6 +2687,120 @@ impl EditorElement {
         })
     }
 
+    fn zed_review_row(
+        bounds: Bounds<Pixels>,
+        scroll_y: ScrollOffset,
+        line_height: Pixels,
+        position: gpui::Point<Pixels>,
+    ) -> Option<DisplayRow> {
+        if !bounds.contains(&position) {
+            return None;
+        }
+        let y = (position.y - bounds.origin.y) / line_height;
+        Some(DisplayRow((scroll_y + f64::from(y)) as u32))
+    }
+
+    fn zed_review_source_row(info: &RowInfo, max_point: Point) -> Option<u32> {
+        if info.diff_status.is_some_and(|status| status.is_deleted()) || info.expand_info.is_some()
+        {
+            return None;
+        }
+        let row = info.buffer_row.or(info.wrapped_buffer_row)?;
+        (Point::new(row, 0) < max_point).then_some(row)
+    }
+
+    fn layout_zed_review_button(
+        &self,
+        gutter: &Gutter,
+        bounds: Bounds<Pixels>,
+        highlights: &mut BTreeMap<DisplayRow, LineHighlight>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if !window.is_window_hovered() || gutter.snapshot.buffer_snapshot().is_dirty() {
+            return None;
+        }
+        let display_row = Self::zed_review_row(
+            bounds,
+            gutter.scroll_position.y,
+            gutter.line_height,
+            window.mouse_position(),
+        )?;
+        let row_info = gutter
+            .row_infos
+            .get(display_row.0.checked_sub(gutter.range.start.0)? as usize)?;
+        let max_point = gutter
+            .snapshot
+            .buffer_snapshot()
+            .as_singleton()?
+            .max_point();
+        let row = Self::zed_review_source_row(row_info, max_point)?;
+        let drag_start = self.editor.read(cx).zed_review_drag_start;
+        if let Some(start) = drag_start {
+            let range = start.min(row)..=start.max(row);
+            let colors = cx.theme().colors();
+            let highlight = LineHighlight {
+                background: solid_background(colors.icon_accent.opacity(0.18)),
+                border: Some(colors.border_focused),
+                include_gutter: true,
+                type_id: None,
+            };
+            // Work in source rows so wrapping and intervening cards do not
+            // change which lines will be part of the draft.
+            for (display_row, info) in gutter.range.iter_rows().zip(gutter.row_infos) {
+                if Self::zed_review_source_row(info, max_point)
+                    .is_some_and(|source| range.contains(&source))
+                {
+                    highlights.insert(display_row, highlight);
+                }
+            }
+        }
+        let editor = self.editor.clone();
+        let mut button = h_flex()
+            .id(("zed-review-add", row as usize))
+            .size(gutter.line_height)
+            .justify_center()
+            .cursor_pointer()
+            .rounded_sm()
+            .bg(cx.theme().colors().icon_accent.opacity(0.14))
+            .hover(|style| style.bg(cx.theme().colors().icon_accent.opacity(0.28)))
+            .child(
+                Icon::new(IconName::Plus)
+                    .size(IconSize::Small)
+                    .color(Color::Accent),
+            )
+            .when(drag_start.is_none(), |button| {
+                button.tooltip(Tooltip::text(
+                    "Cliquer pour commenter ou faire glisser sur plusieurs lignes",
+                ))
+            })
+            // The editor normally treats a gutter click as a triple-click.
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.focus(&editor.read(cx).focus_handle(cx), cx);
+                editor.update(cx, |editor, cx| {
+                    editor.zed_review_drag_start = Some(row);
+                    cx.notify();
+                });
+            })
+            .into_any_element();
+        let origin = gutter.hitbox.origin
+            + point(
+                gutter.dimensions.left_padding - gutter.line_height,
+                gutter.line_height * (display_row.as_f64() - gutter.scroll_position.y) as f32,
+            );
+        button.prepaint_as_root(
+            origin,
+            size(
+                AvailableSpace::Definite(gutter.line_height),
+                AvailableSpace::Definite(gutter.line_height),
+            ),
+            window,
+            cx,
+        );
+        Some(button)
+    }
+
     fn should_render_diff_review_button(
         &self,
         range: Range<DisplayRow>,
@@ -5678,6 +5792,74 @@ impl EditorElement {
         if let Some(diff_review_button) = layout.diff_review_button.as_mut() {
             diff_review_button.paint(window, cx);
         }
+        if layout.zed_review_gutter {
+            if let Some(button) = layout.zed_review_button.as_mut() {
+                button.paint(window, cx);
+            }
+            // Compute the row again during layout so scrolling under a stationary
+            // pointer also moves the button. No timer or LSP hover is involved.
+            let bounds = layout.hitbox.bounds;
+            let scroll_y = layout.position_map.scroll_position.y;
+            let height = layout.position_map.line_height;
+            let row = Self::zed_review_row(bounds, scroll_y, height, window.mouse_position());
+            let editor = self.editor.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                if editor.read(cx).zed_review_drag_start.is_some() {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        cx.stop_propagation();
+                    } else {
+                        editor.update(cx, |editor, cx| {
+                            editor.zed_review_drag_start = None;
+                            cx.notify();
+                        });
+                    }
+                }
+                if Self::zed_review_row(bounds, scroll_y, height, event.position) != row {
+                    cx.notify(editor.entity_id());
+                }
+            });
+            let editor = self.editor.clone();
+            window.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, _, cx| {
+                if phase == DispatchPhase::Capture {
+                    editor.update(cx, |editor, cx| {
+                        editor.zed_review_drag_start = None;
+                        cx.notify();
+                    });
+                }
+            });
+            // The hovered button is replaced as the pointer changes rows.
+            // Resolve the release in the editor even before the next layout.
+            let editor = self.editor.clone();
+            let map = layout.position_map.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                if phase != DispatchPhase::Capture
+                    || event.button != MouseButton::Left
+                    || editor.read(cx).zed_review_drag_start.is_none()
+                {
+                    return;
+                }
+                cx.stop_propagation();
+                editor.update(cx, |editor, cx| {
+                    let Some(start) = editor.zed_review_drag_start.take() else {
+                        return;
+                    };
+                    cx.notify();
+                    if window.is_window_hovered()
+                        && let Some(display_row) =
+                            Self::zed_review_row(bounds, scroll_y, height, event.position)
+                        && map.visible_row_range.contains(&display_row)
+                        && let Some(info) = map.snapshot.row_infos(display_row).next()
+                        && let Some(buffer) = map.snapshot.buffer_snapshot().as_singleton()
+                        && let Some(end) = Self::zed_review_source_row(&info, buffer.max_point())
+                    {
+                        editor.add_zed_review(start, end, cx);
+                    }
+                });
+            });
+        }
     }
 
     fn paint_gutter_highlights(
@@ -8633,8 +8815,23 @@ impl Element for EditorElement {
                     let em_layout_width = window.text_system().em_layout_width(font_id, font_size);
                     let glyph_grid_cell = size(em_advance, line_height);
 
-                    let gutter_dimensions =
+                    let mut gutter_dimensions =
                         snapshot.gutter_dimensions(font_id, font_size, style, window, cx);
+                    let zed_review_gutter = is_singleton
+                        && !is_minimap
+                        && self.split_side.is_none()
+                        && snapshot.show_gutter
+                        && self.editor.read(cx).lsp_data_enabled()
+                        && self
+                            .editor
+                            .read(cx)
+                            .zed_review_gutter_server(cx)
+                            .is_some();
+                    if zed_review_gutter {
+                        // Keep the text, line numbers and breakpoint targets stationary on hover.
+                        gutter_dimensions.left_padding += line_height;
+                        gutter_dimensions.width += line_height;
+                    }
                     let text_width = bounds.size.width - gutter_dimensions.width;
 
                     let settings = EditorSettings::get_global(cx);
@@ -9823,6 +10020,17 @@ impl Element for EditorElement {
                         .ilog10()
                         + 1;
 
+                    let zed_review_button = if zed_review_gutter {
+                        self.layout_zed_review_button(
+                            &gutter,
+                            bounds,
+                            &mut highlighted_rows,
+                            window,
+                            cx,
+                        )
+                    } else {
+                        None
+                    };
                     let diff_review_button = self
                         .should_render_diff_review_button(
                             start_row..end_row,
@@ -10104,6 +10312,8 @@ impl Element for EditorElement {
                         bookmarks,
                         breakpoints,
                         diff_review_button,
+                        zed_review_gutter,
+                        zed_review_button,
                         crease_toggles,
                         crease_trailers,
                         tab_invisible,
@@ -10312,6 +10522,8 @@ pub struct EditorLayout {
     bookmarks: Vec<AnyElement>,
     breakpoints: Vec<AnyElement>,
     diff_review_button: Option<AnyElement>,
+    zed_review_gutter: bool,
+    zed_review_button: Option<AnyElement>,
     crease_toggles: Vec<Option<AnyElement>>,
     expand_toggles: Vec<Option<(AnyElement, gpui::Point<Pixels>)>>,
     diff_hunk_controls: Vec<AnyElement>,

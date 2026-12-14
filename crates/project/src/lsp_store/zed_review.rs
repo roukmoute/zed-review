@@ -1,0 +1,154 @@
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+};
+
+use anyhow::{Result, bail, ensure};
+use async_trait::async_trait;
+use collections::HashMap;
+use futures::{FutureExt, lock::OwnedMutexGuard};
+use gpui::AsyncApp;
+use language::{
+    DynLspInstaller, LanguageRegistry, LanguageServerBinaryLocations, LspAdapter,
+    LspAdapterDelegate, Toolchain,
+};
+use lsp::{LanguageServerBinary, LanguageServerBinaryOptions, LanguageServerName};
+use util::ResultExt;
+
+const NAME: &str = "zed-review";
+const DATA: &str = "ZED_REVIEW_DATA";
+
+// Keep the same language names as Zed Review's extension manifest.
+#[rustfmt::skip]
+const LANGUAGES: &[&str] = &[
+    "Plain Text", "Markdown", "Diff", "Git Commit", "AsciiDoc", "ReStructuredText",
+    "PHP", "Blade", "Twig", "HTML", "CSS", "SCSS", "Less", "Vue.js", "Svelte",
+    "Astro", "JavaScript", "TypeScript", "TSX", "JSX", "GraphQL",
+    "Python", "Ruby", "ERB", "HTML+ERB", "Perl", "Lua", "R", "Julia",
+    "Rust", "Go", "Go Mod", "Go Work", "C", "C++", "C#", "Objective-C",
+    "Java", "Kotlin", "Scala", "Groovy", "Swift", "Dart", "Zig", "Nim",
+    "Elixir", "HEEx", "Erlang", "Clojure", "Haskell", "OCaml", "F#", "Gleam",
+    "Shell Script", "Fish", "PowerShell", "Makefile", "CMake", "Dockerfile",
+    "Docker Compose", "Terraform", "Terraform Vars", "HCL", "Nix", "Ansible",
+    "Helm", "SQL", "Proto", "JSON", "JSONC", "YAML", "TOML", "XML", "INI", "Env",
+];
+
+pub(super) struct ZedReview {
+    executable: PathBuf,
+    data: PathBuf,
+    launcher_env: HashMap<String, String>,
+}
+
+static ADAPTER: LazyLock<Option<Arc<ZedReview>>> = LazyLock::new(|| {
+    let data = std::env::var(DATA).ok()?;
+    if !Path::new(&data).is_absolute() {
+        return None;
+    }
+    Some(Arc::new(ZedReview {
+        executable: std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .log_err()?,
+        launcher_env: HashMap::from_iter([
+            ("PATH".into(), std::env::var("PATH").log_err()?),
+            (DATA.into(), data.clone()),
+        ]),
+        data: data.into(),
+    }))
+});
+
+// On GUI startup Zed replaces PATH from the user's login shell. Preserve
+// the launcher's GitLab client, including the offline one in the demo.
+pub fn capture_zed_review_launcher() {
+    LazyLock::force(&ADAPTER);
+}
+
+pub fn register_zed_review(languages: &LanguageRegistry) {
+    if let Some(adapter) = ADAPTER.as_ref() {
+        for &language in LANGUAGES {
+            languages.register_lsp_adapter(language.into(), adapter.clone());
+        }
+    }
+}
+
+pub(super) fn for_server(name: &LanguageServerName) -> Option<&'static ZedReview> {
+    if name.0 == NAME {
+        ADAPTER.as_deref()
+    } else {
+        None
+    }
+}
+
+impl ZedReview {
+    pub(super) fn accepts(&self, root: &Path) -> bool {
+        let Some(folder) = root.parent() else {
+            return false;
+        };
+        root.ends_with("checkout")
+            && folder.file_name().is_some_and(|key| {
+                let bytes = key.as_encoded_bytes();
+                bytes.len() == 32 && bytes.iter().all(u8::is_ascii_hexdigit)
+            })
+            && self.data.canonicalize().is_ok_and(|data| {
+                let reviews = data.join("reviews");
+                folder.parent() == Some(reviews.as_path()) && !self.executable.starts_with(&reviews)
+            })
+            && root.canonicalize().is_ok_and(|path| path == root)
+            && root.is_dir()
+            && ["review.json", "zed.json"].iter().all(|file| {
+                folder
+                    .join(file)
+                    .symlink_metadata()
+                    .is_ok_and(|metadata| metadata.is_file())
+            })
+    }
+
+    fn command(&self, root: &Path) -> Result<LanguageServerBinary> {
+        // A trust prompt may have been open since we selected this adapter.
+        ensure!(self.accepts(root), "Invalid Zed Review checkout");
+        let path = self.executable.canonicalize()?;
+        ensure!(
+            path == self.executable && path.is_file(),
+            "Invalid Zed Review executable"
+        );
+        Ok(LanguageServerBinary {
+            path,
+            arguments: vec!["--zed-lsp".into(), root.as_os_str().to_owned()],
+            env: Some(self.launcher_env.clone()),
+        })
+    }
+}
+
+#[async_trait(?Send)]
+impl LspAdapter for ZedReview {
+    fn name(&self) -> LanguageServerName {
+        LanguageServerName(NAME.into())
+    }
+
+    fn underline_diagnostic(&self, _: &lsp::Diagnostic) -> bool {
+        false
+    }
+}
+
+#[async_trait(?Send)]
+impl DynLspInstaller for ZedReview {
+    fn get_language_server_command(
+        self: Arc<Self>,
+        delegate: Arc<dyn LspAdapterDelegate>,
+        _: Option<Toolchain>,
+        _: LanguageServerBinaryOptions,
+        _: OwnedMutexGuard<Option<(bool, LanguageServerBinary)>>,
+        _: AsyncApp,
+    ) -> LanguageServerBinaryLocations {
+        async move { (self.command(delegate.worktree_root_path()), None) }.boxed_local()
+    }
+
+    async fn try_fetch_server_binary(
+        &self,
+        _: &Arc<dyn LspAdapterDelegate>,
+        _: PathBuf,
+        _: bool,
+        _: &mut AsyncApp,
+    ) -> Result<LanguageServerBinary> {
+        bail!("Zed Review is built into Zed")
+    }
+}

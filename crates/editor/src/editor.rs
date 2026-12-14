@@ -1002,6 +1002,8 @@ pub struct Editor {
     ime_transaction: Option<TransactionId>,
     pub diagnostics_max_severity: DiagnosticSeverity,
     active_diagnostics: ActiveDiagnostic,
+    zed_review_blocks: Option<Box<diagnostics::ZedReviewBlocks>>,
+    zed_review_drag_start: Option<u32>,
     show_inline_diagnostics: bool,
     inline_diagnostics_update: Task<()>,
     inline_diagnostics_enabled: bool,
@@ -2389,6 +2391,8 @@ impl Editor {
             select_syntax_node_history: SelectSyntaxNodeHistory::default(),
             ime_transaction: None,
             active_diagnostics: ActiveDiagnostic::None,
+            zed_review_blocks: None,
+            zed_review_drag_start: None,
             show_inline_diagnostics: ProjectSettings::get_global(cx).diagnostics.inline.enabled,
             inline_diagnostics_update: Task::ready(()),
             inline_diagnostics: Vec::new(),
@@ -3535,6 +3539,10 @@ impl Editor {
     }
 
     pub fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zed_review_drag_start.take().is_some() {
+            cx.notify();
+            return;
+        }
         self.selection_mark_mode = false;
         self.selection_drag_state = SelectionDragState::None;
 
@@ -10388,7 +10396,10 @@ impl Editor {
             let new_severity = EditorSettings::get_global(cx)
                 .diagnostics_max_severity
                 .unwrap_or(DiagnosticSeverity::Hint);
-            self.set_max_diagnostics_severity(new_severity, cx);
+            if self.diagnostics_max_severity != new_severity {
+                self.set_max_diagnostics_severity(new_severity, cx);
+                self.refresh_zed_review_blocks(window, cx);
+            }
         }
         self.refresh_runnables(None, window, cx);
         self.update_edit_prediction_settings(cx);
@@ -11067,6 +11078,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zed_review_drag_start = None;
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
         self.buffer
@@ -11774,6 +11786,9 @@ impl Editor {
         self.resolve_visible_code_lenses(cx);
 
         if !self.buffer().read(cx).is_singleton() || self.needs_initial_data_update {
+            if self.needs_initial_data_update {
+                self.refresh_zed_review_blocks(window, cx);
+            }
             self.needs_initial_data_update = false;
             self.update_lsp_data(None, window, cx);
             self.refresh_runnables(None, window, cx);

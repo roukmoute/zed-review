@@ -279,6 +279,7 @@ pub fn init(languages: Arc<LanguageRegistry>, fs: Arc<dyn Fs>, node: NodeRuntime
     for language in eslint_languages {
         languages.register_lsp_adapter(language.into(), eslint_adapter.clone());
     }
+    project::lsp_store::register_zed_review(&languages);
 
     let mut subscription = languages.subscribe();
     let mut prev_language_settings = languages.language_settings();

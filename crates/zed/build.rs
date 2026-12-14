@@ -218,23 +218,7 @@ fn main() {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn icon_path() -> std::path::PathBuf {
-    use std::str::FromStr;
-
-    let release_channel = option_env!("RELEASE_CHANNEL").unwrap_or("dev");
-    let channel = match release_channel {
-        "stable" => "",
-        "preview" => "-preview",
-        "nightly" => "-nightly",
-        "dev" => "-dev",
-        _ => "-dev",
-    };
-
-    #[cfg(windows)]
-    let icon = format!("resources/windows/app-icon{}.ico", channel);
-    #[cfg(not(windows))]
-    let icon = format!("resources/app-icon{}.png", channel);
-
-    std::path::PathBuf::from_str(&icon).unwrap()
+    std::path::PathBuf::from("../../review/app-icon.png")
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

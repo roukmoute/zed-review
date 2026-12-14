@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Build the two programs separately so they keep their own Cargo features.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export RELEASE_VERSION
+RELEASE_VERSION=$(script/get-crate-version zed)
+export ZED_BUNDLE=true
+export ZED_UPDATE_EXPLANATION="Install updates from https://github.com/roukmoute/zed-review/releases"
+export CC="${CC:-clang}" CXX="${CXX:-clang++}"
+# Zed embeds fonts, themes and assets when debug assertions are disabled.
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG=0
+export CARGO_PROFILE_DEV_INCREMENTAL=false CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false CARGO_PROFILE_DEV_OVERFLOW_CHECKS=false
+export CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG_ASSERTIONS=false
+for program in zed cli; do
+    cargo build --locked --package "$program" --bin "$program" \
+        --config 'profile.dev.package.cranelift-codegen.opt-level=0' \
+        --config 'profile.dev.package.wasmtime.opt-level=0' \
+        --config 'profile.dev.package.wasmtime-environ.opt-level=0' \
+        --config 'profile.dev.package.wasmtime-internal-cranelift.opt-level=0' \
+        --config 'profile.dev.package.minidumper.opt-level=0' \
+        --config 'profile.dev.package.resvg.opt-level=0'
+done
+exec ./review/package --bin-dir "${CARGO_TARGET_DIR:-target}/debug" "$@"

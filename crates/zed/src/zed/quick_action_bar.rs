@@ -141,6 +141,24 @@ impl Render for QuickActionBar {
         let code_action_enabled = editor_value.code_actions_enabled_for_toolbar(cx);
         let focus_handle = editor_value.focus_handle(cx);
 
+        let review_button = editor_value.supports_zed_review_submission(cx).then(|| {
+            let editor = editor.clone();
+            Button::new("zed-review-submit", "Envoyer la revue…")
+                .start_icon(
+                    Icon::new(IconName::Send)
+                        .size(IconSize::Small)
+                        .color(Color::Accent),
+                )
+                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                .label_size(LabelSize::Small)
+                .tooltip(Tooltip::text(
+                    "Choisir les commentaires et la décision sur la MR GitLab",
+                ))
+                .on_click(move |_, _, cx| {
+                    editor.update(cx, |editor, cx| editor.open_zed_review_submission(cx));
+                })
+        });
+
         let search_button = (editor.buffer_kind(cx) == ItemBufferKind::Singleton).then(|| {
             QuickActionBarButton::new(
                 "toggle buffer search",
@@ -706,6 +724,7 @@ impl Render for QuickActionBar {
         h_flex()
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
+            .children(review_button)
             .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))
             .children(search_button)
@@ -782,6 +801,7 @@ impl ToolbarItemView for QuickActionBar {
             self._inlay_hints_enabled_subscription.take();
 
             if let Some(editor) = active_item.downcast::<Editor>() {
+                let mut supports_review = editor.read(cx).supports_zed_review_submission(cx);
                 let (
                     mut inlay_hints_enabled,
                     mut supports_inlay_hints,
@@ -806,9 +826,13 @@ impl ToolbarItemView for QuickActionBar {
                                 editor.supports_semantic_tokens(cx),
                             )
                         });
-                        let should_notify = inlay_hints_enabled != new_inlay_hints_enabled
+                        let new_supports_review =
+                            editor.read(cx).supports_zed_review_submission(cx);
+                        let should_notify = supports_review != new_supports_review
+                            || inlay_hints_enabled != new_inlay_hints_enabled
                             || supports_inlay_hints != new_supports_inlay_hints
                             || supports_semantic_tokens != new_supports_semantic_tokens;
+                        supports_review = new_supports_review;
                         inlay_hints_enabled = new_inlay_hints_enabled;
                         supports_inlay_hints = new_supports_inlay_hints;
                         supports_semantic_tokens = new_supports_semantic_tokens;

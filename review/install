@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Install or update Zed Review under the current Linux account."""
+
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+HERE = Path(__file__).resolve().parent
+IDENTIFIER = "io.github.roukmoute.ZedReview"
+DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+BASE = DATA / "zed-review"
+APP = BASE / "zed-review.app"
+COMMAND = Path.home() / ".local/bin/zed-review"
+ENTRY = DATA / "applications" / f"{IDENTIFIER}.desktop"
+
+
+def install_file(path, content, mode):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        target = Path(temp) / path.name
+        target.write_bytes(content)
+        target.chmod(mode)
+        target.replace(path)
+
+
+def desktop_file():
+    # The desktop entry and Exec have separate escaping rules.
+    command = str(COMMAND).replace("%", "%%")
+    for character in ('\\', '"', '$', '`'):
+        command = command.replace(character, '\\' + character)
+    command = command.replace('\\', '\\\\')
+    icon = str(APP / "app-icon.svg").replace('\\', '\\\\')
+    return f"""[Desktop Entry]
+Type=Application
+Name=Zed Review
+Comment=Review code and annotate lines in a separate workspace
+Comment[fr]=Relire le code et annoter les lignes dans un espace dédié
+Exec="{command}"
+Icon={icon}
+Terminal=false
+StartupWMClass={IDENTIFIER}
+Categories=Development;IDE;
+""".encode()
+
+
+def install():
+    if not DATA.is_absolute() or any(char in str(DATA) + str(COMMAND) for char in "\n\r"):
+        raise SystemExit("HOME and XDG_DATA_HOME must be absolute, single-line paths.")
+    source = HERE / APP.name
+    marker = APP / "SOURCE"
+    if APP.is_symlink() or (APP.exists() and not (
+        marker.is_file() and not marker.is_symlink() and marker.read_bytes() == (source / "SOURCE").read_bytes()
+    )):
+        raise SystemExit(f"Unrecognized installation at {APP}")
+    for path in (COMMAND, ENTRY):
+        if path.is_symlink() or (path.exists() and (
+            not path.is_file() or path.stat().st_size > 65536 or IDENTIFIER not in path.read_text(errors="replace")
+        )):
+            raise SystemExit(f"Refusing to overwrite an unrelated file at {path}")
+    if not shutil.which("git"):
+        raise SystemExit("Install Git before running Zed Review.")
+    for executable in [source / "bin/zed", source / "libexec/zed-editor"]:
+        libraries = subprocess.check_output(["ldd", executable], text=True,
+                                            env=dict(os.environ, LD_LIBRARY_PATH="", LC_ALL="C"))
+        missing = [line.strip() for line in libraries.splitlines() if "not found" in line]
+        if missing:
+            raise SystemExit("\n".join(missing))
+    BASE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=BASE) as temp:
+        stage = Path(temp) / APP.name
+        shutil.copytree(source, stage)
+        subprocess.run([stage / "bin/zed", "--version"], check=True)
+        profile = BASE / "profile"
+        profile.mkdir(mode=0o700, exist_ok=True)
+        settings = profile / "config/settings.json"
+        if not settings.exists() and not settings.is_symlink():
+            install_file(settings, (stage / "settings.json").read_bytes(), 0o600)
+        previous = Path(temp) / "previous"
+        if APP.exists():
+            APP.rename(previous)
+        try:
+            stage.rename(APP)
+            install_file(COMMAND, (HERE / "zed-review").read_bytes(), 0o755)
+            install_file(ENTRY, desktop_file(), 0o644)
+        except OSError:
+            if APP.exists():
+                APP.rename(stage)
+            if previous.exists():
+                previous.rename(APP)
+            raise
+    print(f"Installed Zed Review. Launch it with {COMMAND}")
+
+
+if __name__ == "__main__":
+    install()

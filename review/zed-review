@@ -1,0 +1,9 @@
+#!/bin/sh
+# io.github.roukmoute.ZedReview
+set -eu
+base="${XDG_DATA_HOME:-$HOME/.local/share}/zed-review"
+export ZED_REVIEW_CLI="$base/zed-review.app/bin/zed"
+export ZED_REVIEW_PROFILE="${ZED_REVIEW_PROFILE:-$base/profile}"
+export ZED_REVIEW_DATA="${ZED_REVIEW_DATA:-$base/data}"
+export PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin"
+exec "$base/zed-review.app/libexec/zed-editor" --review "$@"

@@ -1,0 +1,16 @@
+{
+  "auto_update": false,
+  "telemetry": { "diagnostics": false, "metrics": false },
+  "disable_ai": true,
+  "theme": { "mode": "system", "light": "One Light", "dark": "One Dark" },
+  "project_panel": { "show_diagnostics": "all", "diagnostic_badges": true },
+  "inlay_hints": {
+    "enabled": true,
+    "show_other_hints": true,
+    "show_type_hints": false,
+    "show_parameter_hints": false,
+    "show_value_hints": false,
+    "show_background": true,
+    "edit_debounce_ms": 60
+  }
+}

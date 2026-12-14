@@ -1,0 +1,3 @@
+# This standalone workspace runs before GPUI starts, in its own LSP process
+# or on a worker thread. It relies on stdio pipes, including stdin/stdout.
+avoid-breaking-exported-api = false

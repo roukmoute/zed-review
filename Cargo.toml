@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["review-core"]
 resolver = "2"
 members = [
     "crates/acp_thread",

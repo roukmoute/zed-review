@@ -1,0 +1,481 @@
+use crate::{engine, gitlab};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use url::{Position, Url};
+
+pub(crate) fn prepare(input: &str, base: Option<&str>, head: Option<&str>) -> Result<PathBuf> {
+    ensure!(
+        !input.is_empty(),
+        "Choisis un dépôt Git ou une URL de revue."
+    );
+    if input.contains("://") {
+        ensure!(
+            base.is_none() && head.is_none(),
+            "Les révisions d’une revue distante sont déterminées par la plateforme."
+        );
+        return Remote::parse(input)?.prepare();
+    }
+    let path = Path::new(input);
+    let path = match path.strip_prefix("~") {
+        Ok(relative) => dirs::home_dir()
+            .context("Dossier personnel introuvable.")?
+            .join(relative),
+        Err(_) => path.to_owned(),
+    };
+    let repository = repository_root(&path)?;
+    let head = commit(&repository, head.unwrap_or("HEAD"))?;
+    let base = match base {
+        Some(revision) => commit(&repository, revision)?,
+        None => first_parent(&repository, &head)?,
+    };
+    create_local(&repository, None, &base, &head)
+}
+
+pub(crate) fn import(
+    repository: &Path,
+    url: Option<&str>,
+    base: &str,
+    head: &str,
+) -> Result<PathBuf> {
+    let repository = repository_root(repository)?;
+    let url = url.map(gitlab_url).transpose()?;
+    validate_pair(base, head)?;
+    ensure!(
+        commit(&repository, base)? == base && commit(&repository, head)? == head,
+        "Révisions importées introuvables dans le dépôt."
+    );
+    create_local(&repository, url.as_deref(), base, head)
+}
+
+fn repository_root(path: &Path) -> Result<PathBuf> {
+    let root = git(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .context("Impossible d’ouvrir ce dossier avec Git.")?;
+    ensure!(root.status.success(), "Choisis un dépôt Git local.");
+    let root = String::from_utf8(root.stdout)?;
+    Ok(Path::new(root.trim_end_matches('\n')).canonicalize()?)
+}
+
+fn git(path: &Path) -> Command {
+    let mut command = engine::git(path);
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
+        .stdin(Stdio::null());
+    command
+}
+
+fn commit(repository: &Path, revision: &str) -> Result<String> {
+    ensure!(
+        !revision.is_empty()
+            && !revision.starts_with('-')
+            && !revision.chars().any(char::is_control),
+        "Référence Git invalide."
+    );
+    let response = git(repository)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ])
+        .output()?;
+    ensure!(
+        response.status.success(),
+        "Révision Git introuvable — {revision}"
+    );
+    Ok(String::from_utf8(response.stdout)?.trim().to_owned())
+}
+
+fn first_parent(repository: &Path, head: &str) -> Result<String> {
+    let output = git(repository)
+        .args(["rev-list", "--parents", "--max-count=1", head, "--"])
+        .output()?;
+    ensure!(output.status.success(), "Historique Git illisible.");
+    let line = String::from_utf8(output.stdout)?;
+    let mut commits = line.split_whitespace();
+    ensure!(commits.next() == Some(head), "Historique Git inattendu.");
+    Ok(commits.next().unwrap_or(head).to_owned())
+}
+
+fn validate_pair(base: &str, head: &str) -> Result<()> {
+    ensure!(
+        matches!(head.len(), 40 | 64)
+            && base.len() == head.len()
+            && [base, head].iter().all(|sha| sha
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                && !sha.bytes().all(|byte| byte == b'0')),
+        "Identifiants de commits Git invalides."
+    );
+    Ok(())
+}
+
+pub(crate) fn demo(repository: &Path, base: &str, head: &str) -> Result<PathBuf> {
+    let path = repository
+        .to_str()
+        .context("Chemin de démonstration illisible.")?;
+    engine::create_session("Démo · Facturation", None, base, head, |destination| {
+        checkout(destination, base, head, Origin::Local(path))
+    })
+}
+
+fn create_local(repository: &Path, url: Option<&str>, base: &str, head: &str) -> Result<PathBuf> {
+    let path = repository.to_str().context("Chemin de dépôt invalide.")?;
+    engine::create_session(url.unwrap_or(path), url, base, head, |destination| {
+        checkout(destination, base, head, Origin::Local(path))
+    })
+}
+
+pub(crate) fn gitlab_url(input: &str) -> Result<String> {
+    let source = Remote::parse(input)?;
+    ensure!(
+        source.provider == Provider::GitLab,
+        "URL de MR GitLab attendue."
+    );
+    Ok(source.url.into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Provider {
+    GitLab,
+    GitHub,
+}
+
+struct Remote {
+    provider: Provider,
+    url: Url,
+    project: String,
+    number: u64,
+}
+
+impl Remote {
+    fn parse(input: &str) -> Result<Self> {
+        let malformed = "Adresse HTTPS de MR GitLab ou de pull request GitHub attendue.";
+        let input = input.split(['?', '#']).next().context(malformed)?;
+        let input = input.strip_suffix('/').unwrap_or(input);
+        let url = Url::parse(input).context(malformed)?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str().is_some_and(|host| !host.starts_with('-'))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port() != Some(0)
+                && url.as_str() == input,
+            "{malformed}"
+        );
+        let (provider, separator) = if url.host_str() == Some("github.com") {
+            ensure!(url.port().is_none(), "{malformed}");
+            (Provider::GitHub, "/pull/")
+        } else {
+            (Provider::GitLab, "/-/merge_requests/")
+        };
+        let (project, number) = url
+            .path()
+            .strip_prefix('/')
+            .and_then(|path| path.rsplit_once(separator))
+            .context(malformed)?;
+        ensure!(
+            project.contains('/')
+                && (provider != Provider::GitHub || project.split('/').count() == 2)
+                && project.split('/').all(|segment| {
+                    !segment.is_empty()
+                        && !segment.starts_with(['-', '.'])
+                        && segment
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+                })
+                && !number.starts_with('0')
+                && number.bytes().all(|c| c.is_ascii_digit()),
+            "{malformed}"
+        );
+        Ok(Self {
+            provider,
+            project: project.to_owned(),
+            number: number.parse().context(malformed)?,
+            url,
+        })
+    }
+
+    fn github_metadata(&self) -> Result<Value> {
+        let output = Command::new("gh")
+            .current_dir("/")
+            .args([
+                "api",
+                "--hostname",
+                "github.com",
+                &format!("repos/{}/pulls/{}", self.project, self.number),
+            ])
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .stdin(Stdio::null())
+            .output()
+            .context("Installe gh pour ouvrir une pull request GitHub.")?;
+        ensure!(
+            output.status.success(),
+            "Lecture GitHub impossible. Vérifie ton accès avec gh auth status."
+        );
+        let metadata: Value =
+            serde_json::from_slice(&output.stdout).context("Réponse GitHub illisible.")?;
+        ensure!(
+            metadata["html_url"]
+                .as_str()
+                .is_some_and(|address| address.eq_ignore_ascii_case(self.url.as_str()))
+                && metadata["number"] == self.number
+                && metadata["state"] == "open",
+            "La pull request demandée est fermée ou ne correspond pas à la réponse GitHub."
+        );
+        Ok(metadata)
+    }
+
+    fn prepare(&self) -> Result<PathBuf> {
+        let metadata = match self.provider {
+            Provider::GitHub => self.github_metadata()?,
+            Provider::GitLab => gitlab::metadata(&self.url)?,
+        };
+        let (base, head) = match self.provider {
+            Provider::GitHub => (&metadata["base"]["sha"], &metadata["head"]["sha"]),
+            Provider::GitLab => {
+                let refs = &metadata["diff_refs"];
+                ensure!(
+                    metadata["sha"].is_null() || metadata["sha"] == refs["head_sha"],
+                    "La MR évolue. Réessaie dans un instant."
+                );
+                (&refs["base_sha"], &refs["head_sha"])
+            }
+        };
+        let base = base.as_str().context("Base de la revue indisponible.")?;
+        let head = head
+            .as_str()
+            .context("Révision de la revue indisponible.")?;
+        validate_pair(base, head)?;
+        let publication_url = (self.provider == Provider::GitLab).then_some(self.url.as_str());
+        engine::create_session(
+            self.url.as_str(),
+            publication_url,
+            base,
+            head,
+            |destination| checkout(destination, base, head, Origin::Remote(self)),
+        )
+    }
+
+    fn fetch(&self, destination: &Path, base: &str) -> Result<()> {
+        let https = format!("{}/{}.git", &self.url[..Position::BeforePath], self.project);
+        let ssh = format!(
+            "ssh://git@{}/{}.git",
+            self.url.host_str().context("Hôte absent.")?,
+            self.project,
+        );
+        let refs = match self.provider {
+            Provider::GitLab => vec![format!(
+                "refs/merge-requests/{}/head:refs/zed-review/head",
+                self.number
+            )],
+            // The target branch may have advanced since the PR branched off.
+            Provider::GitHub => vec![
+                format!("refs/pull/{}/head:refs/zed-review/head", self.number),
+                format!("{base}:refs/zed-review/base"),
+            ],
+        };
+        let fetch = |remote: &str| {
+            fetch_command(destination)
+                .arg(remote)
+                .args(&refs)
+                .output()
+                .map(|output| output.status.success())
+        };
+        ensure!(
+            fetch(&https)? || fetch(&ssh)?,
+            "Lecture du dépôt impossible. Vérifie ton accès Git HTTPS ou SSH au projet."
+        );
+        Ok(())
+    }
+}
+
+enum Origin<'a> {
+    Local(&'a str),
+    Remote(&'a Remote),
+}
+
+// Do not keep a remote or a FETCH_HEAD containing a rewritten URL or credentials.
+fn fetch_command(destination: &Path) -> Command {
+    let mut command = git(destination);
+    command.args([
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "--update-shallow",
+        "--",
+    ]);
+    command
+}
+
+fn checkout(destination: &Path, base: &str, head: &str, source: Origin<'_>) -> Result<()> {
+    validate_pair(base, head)?;
+    fs::create_dir(destination)?;
+    let object_format = if head.len() == 64 { "sha256" } else { "sha1" };
+    ensure!(
+        git(destination)
+            .args([
+                "init",
+                "--quiet",
+                "--template=",
+                &format!("--object-format={object_format}")
+            ])
+            .output()?
+            .status
+            .success(),
+        "Impossible de créer le dépôt de revue."
+    );
+    match source {
+        Origin::Remote(remote) => remote.fetch(destination, base)?,
+        Origin::Local(repository) => ensure!(
+            fetch_command(destination)
+                .env("GIT_ALLOW_PROTOCOL", "file")
+                .args([
+                    repository,
+                    &format!("{head}:refs/zed-review/head"),
+                    &format!("{base}:refs/zed-review/base")
+                ])
+                .output()?
+                .status
+                .success(),
+            "Impossible de copier les deux révisions depuis le dépôt local."
+        ),
+    }
+    ensure!(
+        commit(destination, "refs/zed-review/head")? == head && commit(destination, base)? == base,
+        "Les révisions ont changé depuis l’ouverture de la revue. Réessaie."
+    );
+    ensure!(
+        git(destination)
+            .args([
+                "checkout",
+                "--quiet",
+                "--no-recurse-submodules",
+                "--detach",
+                head,
+                "--"
+            ])
+            .output()?
+            .status
+            .success(),
+        "Impossible d’extraire le code à relire."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_canonical_gitlab_merge_request_is_publishable() -> Result<()> {
+        let merge_request = "https://gitlab.example:8443/team/subgroup/project/-/merge_requests/12";
+        assert_eq!(
+            gitlab_url(&format!("{merge_request}/?view=inline#note_17"))?,
+            merge_request
+        );
+        let pull_request = "https://github.com/team/project/pull/42";
+        let remote = Remote::parse(&format!("{pull_request}#discussion_r1234"))?;
+        assert!(remote.provider == Provider::GitHub);
+        assert_eq!(remote.url.as_str(), pull_request);
+        assert_eq!(remote.project, "team/project");
+        assert_eq!(remote.number, 42);
+        assert!(gitlab_url(pull_request).is_err());
+        for malformed in [
+            "https://github.com/team/sub/project/pull/42",
+            "https://github.com:8443/team/project/pull/42",
+            "https://github.com/team/project/-/merge_requests/42",
+            "https://github.com.example/team/project/pull/42",
+            "https://gitlab.example//team/project/-/merge_requests/12",
+            "https://gitlab.example/team/project/-/merge_requests/0",
+            "https://gitlab.example/team/project/-/merge_requests/012",
+            "https://gitlab.example/team/project/-/merge_requests/12/other",
+            "https://gitlab.example/group/../team/project/-/merge_requests/12",
+            "https://gitlab.example/team%2Fgroup/project/-/merge_requests/12",
+            "https://name:token@gitlab.example/team/project/-/merge_requests/12",
+            "http://gitlab.example/team/project/-/merge_requests/12",
+            "file:///tmp/repo/-/merge_requests/12",
+        ] {
+            assert!(Remote::parse(malformed).is_err(), "{malformed}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_complete_commit_ids() {
+        let sha = "a".repeat(40);
+        let long_sha = "b".repeat(64);
+        assert!(validate_pair(&sha, &sha).is_ok());
+        assert!(validate_pair(&long_sha, &long_sha).is_ok());
+        for invalid in ["main", "--all", &long_sha, &"0".repeat(40), &"z".repeat(40)] {
+            assert!(validate_pair(invalid, &sha).is_err());
+            assert!(validate_pair(&sha, invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn isolated_checkout_uses_only_committed_data_and_preserves_a_detached_source() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("local repo");
+        fs::create_dir(&source)?;
+        let run = |args: &[&str]| -> Result<()> {
+            let output = git(&source)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()?;
+            ensure!(
+                output.status.success(),
+                "git {args:?} — {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            Ok(())
+        };
+        run(&["init", "--quiet", "--template="])?;
+        let file = source.join("hello.txt");
+        fs::write(&file, "first")?;
+        run(&["add", "hello.txt"])?;
+        run(&["commit", "-m", "initial"])?;
+        let base = commit(&source, "HEAD")?;
+        assert_eq!(first_parent(&source, &base)?, base);
+        run(&["checkout", "--detach"])?;
+        fs::write(&file, "review")?;
+        run(&["commit", "-am", "second"])?;
+        let head = commit(&source, "HEAD")?;
+        assert_eq!(first_parent(&source, &head)?, base);
+        assert_eq!(commit(&source, "HEAD~1")?, base);
+        assert!(commit(&source, "--all").is_err());
+        fs::write(&file, "uncommitted")?;
+        let destination = temp.path().join("checkout");
+        checkout(
+            &destination,
+            &base,
+            &head,
+            Origin::Local(source.to_str().context("test path")?),
+        )?;
+        assert_eq!(commit(&destination, "HEAD")?, head);
+        assert_eq!(fs::read_to_string(destination.join("hello.txt"))?, "review");
+        assert_eq!(fs::read_to_string(file)?, "uncommitted");
+        for repository in [&source, &destination] {
+            assert!(
+                !git(repository)
+                    .args(["symbolic-ref", "-q", "HEAD"])
+                    .output()?
+                    .status
+                    .success()
+            );
+        }
+        assert!(!destination.join(".git/FETCH_HEAD").exists());
+        assert!(git(&destination).arg("remote").output()?.stdout.is_empty());
+        Ok(())
+    }
+}

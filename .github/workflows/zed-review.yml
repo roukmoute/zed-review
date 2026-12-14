@@ -1,0 +1,122 @@
+name: Zed Review
+
+on:
+  pull_request:
+    branches: [review]
+  push:
+    branches: [review]
+    tags: ['review-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      - name: Test the independent review engine
+        run: |
+          cargo fmt --manifest-path review-core/Cargo.toml -- --check
+          cargo test --locked --manifest-path review-core/Cargo.toml
+          cargo build --locked --manifest-path review-core/Cargo.toml --bin review-cli
+          python3 review/tests/sources.py review-core/target/debug/review-cli
+          python3 review/tests/smoke.py review-core/target/debug/review-cli
+
+  linux:
+    needs: core
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/review-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          persist-credentials: false
+      # The Zed target, Cargo registry and stripped package cannot all fit
+      # on a 14 GiB runner together with the preinstalled Android SDK.
+      - name: Make space on the disposable Linux runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          if (( $(df --output=avail -BG . | tail -1 | tr -d ' G') < 22 )); then
+            sudo rm -rf /usr/local/lib/android/sdk
+          fi
+          df -h .
+      - name: Install build tools
+        run: |
+          ./script/linux
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils libclang-dev libgl1-mesa-dev libgl1-mesa-dri \
+            mesa-vulkan-drivers xvfb xauth xdotool dbus-x11
+          sudo apt-get clean
+      - name: Include dependency licenses
+        run: |
+          cargo install cargo-about --version 0.8.2 --locked
+          ./script/generate-licenses
+      - name: Build and package the editor
+        run: ./review/build
+      - name: Test the built editor
+        run: |
+          python3 review/tests/sources.py target/debug/zed
+          python3 review/tests/smoke.py target/debug/zed
+      - name: Verify the downloadable package and installer
+        run: |
+          cd target
+          # Packaging and tests have finished. Drop only the compiler output
+          # before keeping the unpacked and installed copies side by side.
+          rm -rf debug
+          sha256sum --check zed-review-linux-x86_64.tar.gz.sha256
+          export HOME="$RUNNER_TEMP/test-home"
+          export XDG_DATA_HOME="$HOME/.local/share"
+          mkdir -p "$HOME"
+          tar -xzf zed-review-linux-x86_64.tar.gz -C "$HOME"
+          "$HOME/zed-review/install"
+          desktop-file-validate "$XDG_DATA_HOME/applications/io.github.roukmoute.ZedReview.desktop"
+          "$HOME/.local/bin/zed-review" --help
+          settings="$XDG_DATA_HOME/zed-review/profile/config/settings.json"
+          printf '{"auto_update":false}\n' > "$settings"
+          "$HOME/zed-review/install"
+          grep -Fx '{"auto_update":false}' "$settings"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: zed-review-linux-x86_64
+          path: |
+            target/zed-review-linux-x86_64.tar.gz
+            target/zed-review-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: linux
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/review-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: zed-review-linux-x86_64
+      - name: Publish this tag's tested Linux package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check zed-review-linux-x86_64.tar.gz.sha256
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Zed Review ${GITHUB_REF_NAME#review-v}" \
+            --notes 'Linux x86_64. Verify the SHA256 checksum, extract the archive and run `./zed-review/install`. The source for this build is attached below.' \
+            zed-review-linux-x86_64.tar.gz zed-review-linux-x86_64.tar.gz.sha256

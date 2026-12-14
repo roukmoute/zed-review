@@ -277,6 +277,7 @@ fn show_hover(
 
     let hover_popover_delay = EditorSettings::get_global(cx).hover_popover_delay.0;
     let all_diagnostics_active = editor.all_diagnostics_active();
+    let has_review_blocks = editor.zed_review_blocks.is_some();
     let active_group_id = editor.active_diagnostic_group_id();
 
     let renderer = GlobalDiagnosticRenderer::global(cx);
@@ -318,6 +319,8 @@ fn show_hover(
                     .diagnostics_with_buffer_ids_in_range::<MultiBufferOffset>(offset..offset)
                     .filter(|(_, diagnostic)| {
                         Some(diagnostic.diagnostic.group_id) != active_group_id
+                            && !(has_review_blocks
+                                && diagnostic.diagnostic.source.as_deref() == Some("Zed Review"))
                     })
                     // Find the entry with the most specific range
                     .min_by_key(|(_, entry)| entry.range.end - entry.range.start)

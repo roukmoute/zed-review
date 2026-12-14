@@ -67,6 +67,14 @@ pub(super) enum ActiveDiagnostic {
     Group(ActiveDiagnosticGroup),
 }
 
+const ZED_REVIEW_SOURCE: &str = "Zed Review";
+
+// Keep review blocks separate from the single diagnostic group selected with F8.
+pub(super) struct ZedReviewBlocks {
+    entries: Vec<language::DiagnosticEntry<Point>>,
+    blocks: HashSet<CustomBlockId>,
+}
+
 impl Editor {
     pub fn go_to_diagnostic(
         &mut self,
@@ -277,6 +285,7 @@ impl Editor {
     pub fn disable_diagnostics(&mut self, cx: &mut Context<Self>) {
         self.diagnostics_enabled = false;
         self.set_max_diagnostics_severity(DiagnosticSeverity::Off, cx);
+        self.clear_zed_review_blocks(cx);
         self.dismiss_diagnostics(cx);
         self.inline_diagnostics_update = Task::ready(());
         self.inline_diagnostics.clear();
@@ -334,6 +343,7 @@ impl Editor {
             DiagnosticSeverity::Off
         };
         self.set_max_diagnostics_severity(new_severity, cx);
+        self.refresh_zed_review_blocks(window, cx);
         if self.diagnostics_enabled {
             self.active_diagnostics = ActiveDiagnostic::None;
             self.refresh_inline_diagnostics(false, window, cx);
@@ -386,6 +396,102 @@ impl Editor {
         }
     }
 
+    fn clear_zed_review_blocks(&mut self, cx: &mut Context<Self>) {
+        if let Some(previous) = self.zed_review_blocks.take() {
+            self.display_map
+                .update(cx, |map, cx| map.remove_blocks(previous.blocks, cx));
+            cx.notify();
+        }
+    }
+
+    pub(super) fn refresh_zed_review_blocks(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.diagnostics_enabled()
+            || self.all_diagnostics_active()
+            || !self.buffer.read(cx).is_singleton()
+        {
+            self.clear_zed_review_blocks(cx);
+            return;
+        }
+        let Some(max_severity) = self.diagnostics_max_severity.into_lsp() else {
+            self.clear_zed_review_blocks(cx);
+            return;
+        };
+        let buffer = self.buffer.read(cx).snapshot(cx);
+        let Some(file_buffer) = buffer
+            .as_singleton()
+            .filter(|buffer| buffer.file().is_some() && buffer.has_diagnostics())
+        else {
+            self.clear_zed_review_blocks(cx);
+            return;
+        };
+        let entries = buffer
+            .diagnostics_in_range(Point::zero()..buffer.max_point())
+            .filter(|entry| {
+                entry.diagnostic.source.as_deref() == Some(ZED_REVIEW_SOURCE)
+                    && entry
+                        .diagnostic
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["draftId"].is_string())
+                    && entry.diagnostic.severity <= max_severity
+            })
+            .collect::<Vec<_>>();
+        if entries.is_empty() {
+            self.clear_zed_review_blocks(cx);
+            return;
+        }
+        // Other servers can update frequently. Preserve the existing Markdown views
+        // and their measured heights while the review is unchanged.
+        if self
+            .zed_review_blocks
+            .as_ref()
+            .is_some_and(|previous| previous.entries == entries)
+        {
+            return;
+        }
+        let Some(renderer) = GlobalDiagnosticRenderer::global(cx) else {
+            return;
+        };
+        let cached_entries = entries.iter().map(DiagnosticEntryRef::to_owned).collect();
+        let mut groups = BTreeMap::<usize, Vec<_>>::new();
+        for entry in entries {
+            groups
+                .entry(entry.diagnostic.group_id)
+                .or_default()
+                .push(entry);
+        }
+        let language_registry = self
+            .project()
+            .map(|project| project.read(cx).languages().clone());
+        let snapshot = self.snapshot(window, cx);
+        let mut blocks = Vec::new();
+        for group in groups.into_values() {
+            for mut block in renderer.render_group(
+                group,
+                file_buffer.remote_id(),
+                snapshot.clone(),
+                cx.weak_entity(),
+                language_registry.clone(),
+                cx,
+            ) {
+                block.placement = BlockPlacement::Below(*block.placement.start());
+                blocks.push(block);
+            }
+        }
+        let previous = self.zed_review_blocks.take();
+        let ids = self.display_map.update(cx, |map, cx| {
+            if let Some(previous) = previous {
+                map.remove_blocks(previous.blocks, cx);
+            }
+            map.insert_blocks(blocks, cx).into_iter().collect()
+        });
+        self.zed_review_blocks = Some(Box::new(ZedReviewBlocks {
+            entries: cached_entries,
+            blocks: ids,
+        }));
+        cx.notify();
+    }
+
     pub(super) fn activate_diagnostics(
         &mut self,
         buffer_id: BufferId,
@@ -399,7 +505,16 @@ impl Editor {
         self.dismiss_diagnostics(cx);
         let buffer = self.buffer.read(cx).snapshot(cx);
 
-        let blocks = if let Some(renderer) = GlobalDiagnosticRenderer::global(cx) {
+        let already_visible = diagnostic.diagnostic.source.as_deref() == Some(ZED_REVIEW_SOURCE)
+            && self.zed_review_blocks.as_ref().is_some_and(|review| {
+                review
+                    .entries
+                    .iter()
+                    .any(|entry| entry.diagnostic.group_id == diagnostic.diagnostic.group_id)
+            });
+        let blocks = if already_visible {
+            HashSet::default()
+        } else if let Some(renderer) = GlobalDiagnosticRenderer::global(cx) {
             let snapshot = self.snapshot(window, cx);
             let diagnostic_group = buffer
                 .diagnostic_group(buffer_id, diagnostic.diagnostic.group_id)
@@ -484,6 +599,7 @@ impl Editor {
         } else {
             None
         };
+        let has_review_blocks = self.zed_review_blocks.is_some();
         self.inline_diagnostics_update = cx.spawn_in(window, async move |editor, cx| {
             if let Some(debounce) = debounce {
                 cx.background_executor().timer(debounce).await;
@@ -500,6 +616,12 @@ impl Editor {
                     for diagnostic_entry in
                         snapshot.diagnostics_in_range(MultiBufferOffset(0)..snapshot.len())
                     {
+                        if has_review_blocks
+                            && diagnostic_entry.diagnostic.source.as_deref()
+                                == Some(ZED_REVIEW_SOURCE)
+                        {
+                            continue;
+                        }
                         let message = diagnostic_entry
                             .diagnostic
                             .message
@@ -631,6 +753,7 @@ impl Editor {
             return;
         }
         self.refresh_active_diagnostics(cx);
+        self.refresh_zed_review_blocks(window, cx);
         self.refresh_inline_diagnostics(true, window, cx);
         self.scrollbar_marker_state.dirty = true;
         cx.notify();

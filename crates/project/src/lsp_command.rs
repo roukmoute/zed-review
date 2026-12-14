@@ -3642,6 +3642,12 @@ impl LspCommand for GetCodeActions {
         for (source_server_id, entry) in
             snapshot.diagnostic_entries_in_range_with_server_id(self.range.clone(), false)
         {
+            // Draft bodies and review identifiers belong only to the review server.
+            if source_server_id != target_server_id
+                && entry.diagnostic.source.as_deref() == Some("Zed Review")
+            {
+                continue;
+            }
             let downgrade_markup =
                 source_server_id != target_server_id && entry.diagnostic.message.has_lsp_markup();
             let entry = entry.clone().map_coordinates(|range| {

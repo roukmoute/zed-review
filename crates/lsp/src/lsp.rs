@@ -1141,6 +1141,8 @@ impl LanguageServer {
                 experimental: Some(json!({
                     "serverStatusNotification": true,
                     "localDocs": true,
+                    "zedReviewBlocks": true,
+                    "zedReviewGutter": true,
                 })),
                 window: Some(WindowClientCapabilities {
                     work_done_progress: Some(true),

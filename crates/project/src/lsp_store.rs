@@ -23,6 +23,8 @@ pub mod log_store;
 pub mod lsp_ext_command;
 pub mod rust_analyzer_ext;
 mod semantic_tokens;
+mod zed_review;
+pub use zed_review::{capture_zed_review_launcher, register_zed_review};
 pub mod vue_language_server_ext;
 
 use self::code_lens::CodeLensData;
@@ -440,14 +442,25 @@ impl LocalLspStore {
         start_mode: LanguageServerStartMode,
         cx: &mut App,
     ) -> Option<LanguageServerId> {
+        // One review server per checkout, independent of the source language,
+        // toolchain and project overrides of the executable or arguments.
+        let (settings, toolchain) =
+            if let Some(adapter) = zed_review::for_server(&disposition.server_name) {
+                if !adapter.accepts(delegate.worktree_root_path()) {
+                    return None;
+                }
+                (Arc::<LspSettings>::default(), None)
+            } else {
+                (disposition.settings.clone(), disposition.toolchain.clone())
+            };
         let key = LanguageServerSeed {
             worktree_id: worktree_handle.read(cx).id(),
             name: disposition.server_name.clone(),
             settings: LanguageServerSeedSettings {
-                binary: disposition.settings.binary.clone(),
-                initialization_options: disposition.settings.initialization_options.clone(),
+                binary: settings.binary.clone(),
+                initialization_options: settings.initialization_options.clone(),
             },
-            toolchain: disposition.toolchain.clone(),
+            toolchain,
         };
         if start_mode == LanguageServerStartMode::Explicit {
             self.language_server_start_overrides
@@ -472,7 +485,7 @@ impl LocalLspStore {
                 worktree_handle,
                 delegate,
                 adapter,
-                disposition.settings.clone(),
+                settings,
                 key.clone(),
                 language_name.clone(),
                 cx,
@@ -929,6 +942,11 @@ impl LocalLspStore {
                     }?
                 }
             };
+            // Zed Review uses the launcher's PATH and credentials for GitLab. Never
+            // let the reviewed project replace the environment of the publisher.
+            if zed_review::for_server(&adapter.name).is_some() {
+                return Ok(binary);
+            }
             let mut shell_env = delegate.shell_env().await;
 
             shell_env.extend(binary.env.unwrap_or_default());
@@ -7868,6 +7886,21 @@ impl LspStore {
             );
             cx.background_spawn(async move { Ok(Some(task.await?)) })
         }
+    }
+
+    pub fn code_actions_for_server(
+        &mut self,
+        buffer: Entity<Buffer>,
+        range: Range<Anchor>,
+        server_id: LanguageServerId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<CodeAction>>> {
+        self.request_lsp(
+            buffer,
+            LanguageServerToQuery::Other(server_id),
+            GetCodeActions { range, kinds: None },
+            cx,
+        )
     }
 
     pub fn code_actions(

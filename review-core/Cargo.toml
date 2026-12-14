@@ -1,0 +1,32 @@
+[package]
+name = "zed-review-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+path = "src/review.rs"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5.15"
+dirs = "6"
+libc = "0.2"
+eframe = { version = "=0.37.0", default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "glow", "wayland", "x11"] }
+egui_commonmark = { version = "0.26", default-features = false }
+lsp-server = "0.10.0"
+pulldown-cmark = { version = "0.13", default-features = false }
+rfd = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+url = "2"
+
+[profile.release]
+strip = true

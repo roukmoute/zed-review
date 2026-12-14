@@ -1,0 +1,672 @@
+//! Comment editor for Zed Review. The GUI has no publishing capability.
+//! Its private pipes carry display data and the user's save or publish choice.
+//! Only the original LSP can validate the destination and contact GitLab.
+use super::{
+    Draft, Review,
+    formatting::{self, Format},
+    gitlab,
+};
+use crate::appearance::{
+    self, ACCENT, ACTIVE_BG, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
+};
+use anyhow::{Context, Result, ensure};
+use crossbeam_channel::{Sender, bounded};
+use eframe::egui::{
+    self, Align, Button, FontId, Frame, Id, Key, Layout, Modifiers, RichText, Stroke, Ui,
+    text::{CCursor, CCursorRange},
+    vec2,
+};
+use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+const EDIT_TITLE: &str = "Modifier le commentaire · Zed Review";
+const EDIT_SIZE: egui::Vec2 = vec2(980., 556.);
+const EDIT_MIN: egui::Vec2 = vec2(720., 390.);
+
+#[derive(Serialize, Deserialize)]
+struct Content {
+    creating: bool,
+    read_only: bool,
+    editable: bool,
+    publishable: bool,
+    published_body: Option<String>,
+    title: String,
+    destination: String,
+    url: String,
+    body: String,
+    suggestion: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Submission {
+    body: String,
+    publish: bool,
+}
+
+pub(super) enum Event {
+    Save(String, Sender<Result<(), String>>),
+    Closed(Result<bool>),
+}
+
+fn send(mut writer: impl Write, value: &impl Serialize) -> Result<()> {
+    serde_json::to_writer(&mut writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+pub(super) fn open(
+    review: &Review,
+    draft: &Draft,
+    creating: bool,
+    preview: bool,
+    events: Sender<Event>,
+) -> Result<()> {
+    let content = Content {
+        creating,
+        read_only: preview,
+        publishable: review.gitlab,
+        editable: creating || review.editable(draft),
+        published_body: draft.published.as_ref().map(|p| p.body.clone()),
+        title: draft.title.clone(),
+        destination: draft.destination.clone(),
+        url: review.url.clone(),
+        body: draft.body.clone(),
+        suggestion: gitlab::suggestion(review, draft),
+    };
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg("--zed-editor")
+        .current_dir(&review.folder)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("Impossible de démarrer l’éditeur de commentaire.")?;
+    // A native event loop needs its own main thread. Keep the LSP responsive
+    // while the window is open, including when a long draft fills the pipe.
+    std::thread::spawn(move || {
+        let mut exchange = || -> Result<bool> {
+            let mut input = child.stdin.take().unwrap();
+            let output = BufReader::new(child.stdout.take().unwrap());
+            send(&mut input, &content)?;
+            for line in output.lines() {
+                let submission: Submission = serde_json::from_str(&line?)?;
+                let (reply, result) = bounded(1);
+                events.send(Event::Save(submission.body, reply))?;
+                let saved = result.recv()?;
+                send(&mut input, &saved)?;
+                if saved.is_ok() {
+                    return Ok(submission.publish);
+                }
+            }
+            Ok(false)
+        };
+        let outcome = exchange();
+        if outcome.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let _ = events.send(Event::Closed(outcome.and_then(|publish| {
+            ensure!(
+                status?.success(),
+                "L’éditeur s’est arrêté. Essaie l’action « Modifier dans un onglet Markdown »."
+            );
+            Ok(publish)
+        })));
+    });
+    Ok(())
+}
+
+fn read<T: serde::de::DeserializeOwned>() -> Result<T> {
+    let mut line = String::new();
+    ensure!(
+        io::stdin().read_line(&mut line)? > 0,
+        "Connexion à Zed interrompue."
+    );
+    Ok(serde_json::from_str(&line)?)
+}
+
+pub fn run_editor() -> Result<()> {
+    let content: Content = read()?;
+    let (title, size, minimum) = if content.read_only {
+        // A short comment should feel like a card. Longer discussions and
+        // suggestions can scroll without pushing the controls off screen.
+        let rows = content.body.lines().take(16).count() as f32;
+        let height = (228. + rows * 24.).min(560.);
+        (
+            "Aperçu du commentaire · Zed Review",
+            vec2(800., height),
+            vec2(520., 220.),
+        )
+    } else if content.creating {
+        ("Ajouter un commentaire · Zed Review", EDIT_SIZE, EDIT_MIN)
+    } else {
+        (EDIT_TITLE, EDIT_SIZE, EDIT_MIN)
+    };
+    eframe::run_native(
+        title,
+        eframe::NativeOptions {
+            centered: true,
+            viewport: egui::ViewportBuilder::default()
+                .with_app_id("io.github.roukmoute.ZedReview.editor")
+                .with_active(true)
+                .with_inner_size(size)
+                .with_min_inner_size(minimum),
+            ..Default::default()
+        },
+        Box::new(move |cc| {
+            appearance::install(&cc.egui_ctx);
+            Ok(Box::new(Editor {
+                focus: !content.read_only,
+                content,
+                preview: false,
+                markdown: CommonMarkCache::default(),
+                selection: None,
+                error: String::new(),
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Impossible d’ouvrir l’éditeur de commentaire. {e}"))
+}
+
+struct Editor {
+    content: Content,
+    preview: bool,
+    markdown: CommonMarkCache,
+    focus: bool,
+    selection: Option<CCursorRange>,
+    error: String,
+}
+
+fn editor_id() -> Id {
+    Id::unique("zed-review-body")
+}
+
+impl Editor {
+    fn submit(&self, publish: bool) -> Result<()> {
+        send(
+            io::stdout().lock(),
+            &Submission {
+                body: self.content.body.clone(),
+                publish,
+            },
+        )?;
+        read::<Result<(), String>>()?.map_err(anyhow::Error::msg)
+    }
+
+    fn format(&mut self, format: Format) {
+        let end = self.content.body.chars().count();
+        let selection = self.selection.map_or(end..end, |cursor| {
+            let range = cursor.as_sorted_char_range();
+            range.start.0..range.end.0
+        });
+        let range = formatting::apply(
+            &mut self.content.body,
+            selection,
+            format,
+            self.content.suggestion.as_deref(),
+        );
+        self.selection = Some(CCursorRange::two(
+            CCursor::new(range.start),
+            CCursor::new(range.end),
+        ));
+        self.focus = true;
+    }
+
+    fn header(&self, ui: &mut Ui) {
+        let (background, color) = if self.content.read_only {
+            (egui::Color32::from_rgb(62, 50, 37), AMBER)
+        } else {
+            (ACTIVE_BG, ACCENT)
+        };
+        let title = |ui: &mut Ui, size| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.content.title)
+                        .font(semibold(size))
+                        .color(INK),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&self.content.title);
+        };
+        ui.horizontal(|ui| {
+            let mr = self.content.url.rsplit('/').next().unwrap_or_default();
+            Frame::new()
+                .fill(background)
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(if let Some(published) = &self.content.published_body {
+                            if published == &self.content.body {
+                                "●   Publié"
+                            } else {
+                                "●   Publié · Modifications locales"
+                            }
+                        } else if self.content.editable {
+                            "●   Brouillon local"
+                        } else {
+                            "Lecture seule"
+                        })
+                        .font(semibold(12.))
+                        .color(color),
+                    );
+                });
+            ui.label(
+                RichText::new(if self.content.publishable {
+                    format!("MR !{mr}")
+                } else {
+                    "Revue locale".into()
+                })
+                .color(MUTED),
+            )
+            .on_hover_text(&self.content.url);
+            ui.separator();
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.content.destination)
+                        .monospace()
+                        .color(MUTED),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&self.content.destination);
+            if !self.content.read_only {
+                ui.separator();
+                title(ui, 15.);
+            }
+        });
+        if self.content.read_only {
+            title(ui, 20.);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        use Format::*;
+        let narrow = ui.available_width() < 790.;
+        ui.spacing_mut().item_spacing.x = if narrow { 1. } else { 4. };
+        ui.spacing_mut().button_padding = vec2(6., 4.);
+        for (tab, label) in [(false, "Écrire"), (true, "Aperçu")] {
+            if ui
+                .selectable_label(
+                    self.preview == tab,
+                    RichText::new(label).font(semibold(13.)),
+                )
+                .clicked()
+            {
+                self.preview = tab;
+                self.focus = !tab;
+            }
+        }
+        ui.separator();
+        if self.preview {
+            ui.label(RichText::new("Aperçu Markdown").color(MUTED));
+            return;
+        }
+        for (format, icon, help) in [
+            (Heading, "H", "Titre"),
+            (Bold, "B", "Gras"),
+            (Italic, "I", "Italique"),
+            (Strike, "S", "Barré"),
+            (Code, "<>", "Code en ligne"),
+            (CodeBlock, "{ }", "Bloc de code"),
+            (Link, "🔗", "Insérer un lien"),
+            (Quote, "❞", "Citation"),
+            (BulletList, "• ≡", "Liste à puces"),
+            (OrderedList, "1.", "Liste numérotée"),
+            (TaskList, "☑", "Liste de tâches"),
+            (Table, "▦", "Tableau"),
+        ] {
+            if matches!(format, Code | BulletList) {
+                ui.separator();
+            }
+            let label = RichText::new(icon).color(INK).size(15.);
+            let label = match format {
+                Bold => label.font(semibold(16.)),
+                Italic => label.italics(),
+                Strike => label.strikethrough(),
+                Code | CodeBlock => label.monospace(),
+                _ => label,
+            };
+            let shortcut = match format {
+                Bold => Some(Key::B),
+                Italic => Some(Key::I),
+                Link => Some(Key::K),
+                _ => None,
+            };
+            let tooltip = if let Some(key) = shortcut {
+                let keys = ui
+                    .ctx()
+                    .format_shortcut(&egui::KeyboardShortcut::new(Modifiers::COMMAND, key));
+                format!("{help}   {keys}")
+            } else {
+                help.to_owned()
+            };
+            let clicked = ui
+                .add(
+                    Button::new(label)
+                        .frame_when_inactive(false)
+                        .min_size(vec2(28., 30.)),
+                )
+                .on_hover_text(tooltip)
+                .clicked();
+            if clicked
+                || shortcut
+                    .is_some_and(|key| ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, key)))
+            {
+                self.format(format);
+            }
+        }
+        ui.menu_button(RichText::new("☺").size(17.), |ui| {
+            egui::Grid::new("emoji").show(ui, |ui| {
+                for row in [
+                    ["👍", "👎", "💡", "💬"],
+                    ["😊", "🎉", "🚀", "❤"],
+                    ["🐛", "⚠", "✔", "❓"],
+                ] {
+                    for symbol in row {
+                        if ui.button(RichText::new(symbol).size(18.)).clicked() {
+                            self.format(Emoji(symbol));
+                            ui.close();
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        })
+        .response
+        .on_hover_text("Insérer un emoji");
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let button = Button::new(
+                RichText::new("+  Suggestion")
+                    .font(semibold(13.))
+                    .color(ACCENT),
+            )
+            .fill(ACTIVE_BG)
+            .min_size(vec2(115., 30.));
+            if ui
+                .add_enabled(self.content.suggestion.is_some(), button)
+                .on_hover_text("Insérer les lignes commentées, puis modifier le code proposé")
+                .on_disabled_hover_text(
+                    "Sélectionne un commentaire sur une plage de code compatible avec GitLab.",
+                )
+                .clicked()
+            {
+                self.format(Suggestion);
+            }
+        });
+    }
+
+    fn show_preview(&mut self, ui: &mut Ui) {
+        let body = &self.content.body;
+        let mut next = 0;
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Body, FontId::proportional(16.));
+        ui.style_mut()
+            .text_styles
+            .insert(egui::TextStyle::Monospace, FontId::monospace(15.));
+        for change in super::card::changes(body, self.content.suggestion.as_deref()) {
+            let prose = &body[next..change.range.start];
+            if !prose.trim().is_empty() {
+                CommonMarkViewer::new().show(ui, &mut self.markdown, prose);
+            }
+            show_change(ui, change.before, change.after);
+            next = change.range.end;
+        }
+        if !body[next..].trim().is_empty() {
+            CommonMarkViewer::new().show(ui, &mut self.markdown, &body[next..]);
+        }
+    }
+
+    // This view deliberately has no form, save shortcut, or publish action.
+    // The writer's own Markdown preview tab remains part of its edit session.
+    fn reader(&mut self, ui: &mut Ui) {
+        let mut close = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let mut edit = false;
+        egui::Panel::bottom("reader-actions")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::symmetric(20, 12)),
+            )
+            .show(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.content.editable {
+                        edit = appearance::primary(ui, "Modifier", true);
+                    }
+                    close |= ui
+                        .add(Button::new("Fermer").min_size(vec2(90., 36.)))
+                        .clicked();
+                });
+            });
+        egui::Panel::top("reader-heading")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::symmetric(20, 14)),
+            )
+            .show(ui, |ui| self.header(ui));
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::symmetric(20, 0)),
+            )
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1., BORDER))
+                    .inner_margin(16)
+                    .corner_radius(8)
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("reader-body")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.show_preview(ui));
+                    });
+            });
+        if close {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if edit {
+            self.content.read_only = false;
+            self.focus = true;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(EDIT_TITLE.into()));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::MinInnerSize(EDIT_MIN));
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(EDIT_SIZE));
+        }
+    }
+
+    fn body(&mut self, ui: &mut Ui) {
+        let size = ui.available_size();
+        egui::ScrollArea::vertical()
+            .id_salt(("comment", self.preview))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.preview {
+                    self.show_preview(ui);
+                } else {
+                    let mut output = egui::TextEdit::multiline(&mut self.content.body)
+                        .id(editor_id())
+                        .frame(Frame::NONE)
+                        .font(FontId::monospace(16.))
+                        .text_color(INK)
+                        .hint_text("Écrire un commentaire en Markdown…")
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(1)
+                        .min_size(size)
+                        .lock_focus(true)
+                        .show(ui);
+                    // egui collapses the selection while a toolbar button owns
+                    // focus. Restore it after layout so typing replaces the placeholder.
+                    if self.focus {
+                        output.response.request_focus();
+                        if let Some(selection) = self.selection {
+                            output.state.cursor.set_char_range(Some(selection));
+                            output.state.store(ui.ctx(), editor_id());
+                        }
+                        self.focus = false;
+                    } else if output.response.has_focus() {
+                        self.selection = output.state.cursor.char_range();
+                    }
+                }
+            });
+    }
+}
+
+fn show_change(ui: &mut Ui, before: Option<&str>, after: &str) {
+    ui.label(
+        RichText::new("Suggestion")
+            .font(semibold(13.))
+            .color(ACCENT),
+    );
+    if before == Some(after) {
+        ui.colored_label(AMBER, "Le code proposé est identique à l’original.");
+    }
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        if let Some(code) = before {
+            code_band(ui, "−", code, egui::Color32::from_rgb(63, 46, 52), WARN);
+        }
+        code_band(ui, "+", after, ACTIVE_BG, ACCENT);
+    });
+}
+
+fn code_band(ui: &mut Ui, sign: &str, code: &str, fill: egui::Color32, accent: egui::Color32) {
+    Frame::new()
+        .fill(fill)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 18.;
+            for line in code.split('\n') {
+                ui.horizontal_top(|ui| {
+                    ui.label(
+                        RichText::new(sign)
+                            .font(FontId::monospace(16.))
+                            .color(accent),
+                    );
+                    ui.add_space(4.);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(line).font(FontId::monospace(15.)).color(INK),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+            }
+        });
+}
+
+impl eframe::App for Editor {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.content.read_only {
+            self.reader(ui);
+            return;
+        }
+        let mut cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let mut save = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        let mut publish = false;
+        let valid = !self.content.body.trim().is_empty();
+        let published = self.content.published_body.as_ref();
+        let (save_label, send_label, tooltip, hint) = if published.is_some() {
+            (
+                "Enregistrer localement",
+                "Mettre à jour sur GitLab",
+                "Modifier le commentaire existant sur la MR",
+                "Mise à jour du commentaire publié",
+            )
+        } else {
+            (
+                "Enregistrer le brouillon",
+                "Publier sur GitLab",
+                "Publier immédiatement ce commentaire sur la MR",
+                "Publication immédiate de ce commentaire",
+            )
+        };
+        egui::Panel::bottom("actions")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::symmetric(20, 15)),
+            )
+            .show(ui, |ui| {
+                if !self.error.is_empty() {
+                    ui.colored_label(WARN, &self.error);
+                }
+                ui.horizontal(|ui| {
+                    cancel |= ui
+                        .add(Button::new("Annuler").min_size(vec2(84., 36.)))
+                        .clicked();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        save |= appearance::primary(ui, save_label, valid);
+                        if !self.content.publishable {
+                            return;
+                        }
+                        publish = ui
+                            .add_enabled(
+                                valid && published != Some(&self.content.body),
+                                Button::new(send_label).min_size(vec2(150., 36.)),
+                            )
+                            .on_hover_text(tooltip)
+                            .clicked();
+                        if ui.available_width() > 265. {
+                            ui.label(RichText::new(hint).size(12.).color(MUTED));
+                        }
+                    });
+                });
+            });
+        egui::Panel::top("heading")
+            .resizable(false)
+            .frame(
+                Frame::new()
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::symmetric(20, 14)),
+            )
+            .show(ui, |ui| self.header(ui));
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(CANVAS)
+                    .inner_margin(egui::Margin::symmetric(20, 0)),
+            )
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(SURFACE)
+                    .stroke(Stroke::new(1., BORDER))
+                    .corner_radius(8)
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| ui.horizontal(|ui| self.toolbar(ui)));
+                        Frame::new()
+                            .fill(SIDEBAR)
+                            .inner_margin(16)
+                            .corner_radius(egui::CornerRadius {
+                                sw: 8,
+                                se: 8,
+                                ..Default::default()
+                            })
+                            .show(ui, |ui| self.body(ui));
+                    });
+            });
+        if cancel {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if (save || publish) && !self.content.body.trim().is_empty() {
+            match self.submit(publish) {
+                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => self.error = format!("Enregistrement impossible. {e:#}"),
+            }
+        }
+    }
+}
