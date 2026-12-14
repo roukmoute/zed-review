@@ -32,6 +32,10 @@ struct Content {
     editable: bool,
     provider: Option<Provider>,
     published_body: Option<String>,
+    #[serde(default)]
+    pending_count: usize,
+    #[serde(default)]
+    in_review: bool,
     title: String,
     destination: String,
     url: String,
@@ -39,15 +43,41 @@ struct Content {
     suggestion: Option<String>,
 }
 
+impl Content {
+    fn review_choice(&self) -> Option<bool> {
+        // An imported draft is never included just because another comment
+        // has already started a review.
+        (self.provider.is_some() && self.editable && self.published_body.is_none())
+            .then_some(self.creating || self.in_review)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Action {
+    Draft,
+    Add,
+    Finish,
+    Publish,
+}
+
+impl Action {
+    fn save(review_choice: Option<bool>) -> Self {
+        match review_choice {
+            Some(true) => Self::Add,
+            _ => Self::Draft,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Submission {
     body: String,
-    publish: bool,
+    action: Action,
 }
 
 pub(super) enum Event {
-    Save(String, Sender<Result<(), String>>),
-    Closed(Result<bool>),
+    Save(String, Action, Sender<Result<(), String>>),
+    Closed(Result<Option<Action>>),
 }
 
 fn send(mut writer: impl Write, value: &impl Serialize) -> Result<()> {
@@ -70,6 +100,8 @@ pub(super) fn open(
         provider: review.provider,
         editable: creating || review.editable(draft),
         published_body: draft.published.as_ref().map(|p| p.body.clone()),
+        pending_count: review.pending_count(),
+        in_review: review.in_review(draft),
         title: draft.title.clone(),
         destination: draft.destination.clone(),
         url: review.url.clone(),
@@ -86,34 +118,47 @@ pub(super) fn open(
     // A native event loop needs its own main thread. Keep the LSP responsive
     // while the window is open, including when a long draft fills the pipe.
     std::thread::spawn(move || {
-        let mut exchange = || -> Result<bool> {
-            let mut input = child.stdin.take().unwrap();
-            let output = BufReader::new(child.stdout.take().unwrap());
+        let mut exchange = || -> Result<Option<Action>> {
+            let mut input = child
+                .stdin
+                .take()
+                .context("Entrée de l’éditeur indisponible.")?;
+            let output = BufReader::new(
+                child
+                    .stdout
+                    .take()
+                    .context("Sortie de l’éditeur indisponible.")?,
+            );
             send(&mut input, &content)?;
             for line in output.lines() {
                 let submission: Submission = serde_json::from_str(&line?)?;
                 let (reply, result) = bounded(1);
-                events.send(Event::Save(submission.body, reply))?;
+                events.send(Event::Save(submission.body, submission.action, reply))?;
                 let saved = result.recv()?;
                 send(&mut input, &saved)?;
                 if saved.is_ok() {
-                    return Ok(submission.publish);
+                    return Ok(Some(submission.action));
                 }
             }
-            Ok(false)
+            Ok(None)
         };
         let outcome = exchange();
-        if outcome.is_err() {
-            let _ = child.kill();
+        if outcome.is_err()
+            && let Err(error) = child.kill()
+        {
+            eprintln!("Fermeture de l’éditeur impossible. {error}");
         }
         let status = child.wait();
-        let _ = events.send(Event::Closed(outcome.and_then(|publish| {
+        let closed = outcome.and_then(|action| {
             ensure!(
                 status?.success(),
                 "L’éditeur s’est arrêté. Essaie l’action « Modifier dans un onglet Markdown »."
             );
-            Ok(publish)
-        })));
+            Ok(action)
+        });
+        if events.send(Event::Closed(closed)).is_err() {
+            eprintln!("Connexion à Zed interrompue.");
+        }
     });
     Ok(())
 }
@@ -159,6 +204,7 @@ pub fn run_editor() -> Result<()> {
             appearance::install(&cc.egui_ctx);
             Ok(Box::new(Editor {
                 focus: !content.read_only,
+                review_choice: content.review_choice(),
                 content,
                 preview: false,
                 markdown: CommonMarkCache::default(),
@@ -172,6 +218,7 @@ pub fn run_editor() -> Result<()> {
 
 struct Editor {
     content: Content,
+    review_choice: Option<bool>,
     preview: bool,
     markdown: CommonMarkCache,
     focus: bool,
@@ -191,12 +238,12 @@ impl Provider {
 }
 
 impl Editor {
-    fn submit(&self, publish: bool) -> Result<()> {
+    fn submit(&self, action: Action) -> Result<()> {
         send(
             io::stdout().lock(),
             &Submission {
                 body: self.content.body.clone(),
-                publish,
+                action,
             },
         )?;
         read::<Result<(), String>>()?.map_err(anyhow::Error::msg)
@@ -251,6 +298,8 @@ impl Editor {
                             } else {
                                 "●   Publié · Modifications locales"
                             }
+                        } else if self.content.in_review && self.content.read_only {
+                            "●   Brouillon dans la revue"
                         } else if self.content.editable {
                             "●   Brouillon local"
                         } else {
@@ -489,6 +538,84 @@ impl Editor {
         }
     }
 
+    fn review_option(&mut self, ui: &mut Ui) {
+        let Some(include) = &mut self.review_choice else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            let count = self.content.pending_count;
+            let label = if count == 0 {
+                "Démarrer une revue"
+            } else {
+                "Ajouter à la revue"
+            };
+            ui.checkbox(include, RichText::new(label).font(semibold(14.)));
+            if count > 0 {
+                ui.label(
+                    RichText::new(format!("{} en attente", super::batch::count(count)))
+                        .color(ACCENT)
+                        .size(13.),
+                );
+            }
+            ui.separator();
+            let hint = if *include {
+                "Le brouillon reste local jusqu’à l’envoi de la revue."
+            } else if self.content.in_review {
+                "Enregistrer retirera ce brouillon de la revue."
+            } else {
+                "Ce brouillon sera enregistré à part."
+            };
+            ui.label(RichText::new(hint).size(12.).color(MUTED));
+        });
+    }
+
+    fn buttons(&self, ui: &mut Ui) -> Option<Action> {
+        let valid = !self.content.body.trim().is_empty();
+        let published = self.content.published_body.as_ref();
+        let save_label = if published.is_some() {
+            "Enregistrer localement"
+        } else {
+            "Enregistrer le brouillon"
+        };
+        let save =
+            appearance::primary(ui, save_label, valid).then(|| Action::save(self.review_choice));
+        let Some(provider) = self.content.provider else {
+            return save;
+        };
+        let (action, label, tooltip) = match (published, self.review_choice) {
+            (Some(_), _) => (
+                Action::Publish,
+                provider.publication_label(true),
+                "Modifier le commentaire existant",
+            ),
+            (None, Some(true)) => (
+                Action::Finish,
+                "Terminer la revue…".into(),
+                "Enregistrer ce brouillon et choisir les commentaires et la décision avant l’envoi.",
+            ),
+            _ => (
+                Action::Publish,
+                provider.publication_label(false),
+                "Publier immédiatement ce commentaire",
+            ),
+        };
+        let clicked = ui
+            .add_enabled(
+                valid && published != Some(&self.content.body),
+                Button::new(label).min_size(vec2(150., 36.)),
+            )
+            .on_hover_text(tooltip)
+            .clicked();
+        if published.is_some() && ui.available_width() > 265. {
+            ui.label(
+                RichText::new("Mise à jour du commentaire publié")
+                    .size(12.)
+                    .color(MUTED),
+            );
+        }
+        clicked.then_some(action).or(save)
+    }
+
     fn body(&mut self, ui: &mut Ui) {
         let size = ui.available_size();
         egui::ScrollArea::vertical()
@@ -579,24 +706,8 @@ impl eframe::App for Editor {
             return;
         }
         let mut cancel = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let mut save = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
-        let mut publish = false;
-        let valid = !self.content.body.trim().is_empty();
-        let published = self.content.published_body.as_ref();
-        let (save_label, tooltip, hint) = if published.is_some() {
-            (
-                "Enregistrer localement",
-                "Modifier le commentaire existant",
-                "Mise à jour du commentaire publié",
-            )
-        } else {
-            (
-                "Enregistrer le brouillon",
-                "Publier immédiatement ce commentaire",
-                "Publication immédiate de ce commentaire",
-            )
-        };
-        egui::Panel::bottom("actions")
+        let save = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        let mut action = egui::Panel::bottom("actions")
             .resizable(false)
             .frame(
                 Frame::new()
@@ -607,29 +718,17 @@ impl eframe::App for Editor {
                 if !self.error.is_empty() {
                     ui.colored_label(WARN, &self.error);
                 }
+                self.review_option(ui);
                 ui.horizontal(|ui| {
                     cancel |= ui
                         .add(Button::new("Annuler").min_size(vec2(84., 36.)))
                         .clicked();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        save |= appearance::primary(ui, save_label, valid);
-                        let Some(provider) = self.content.provider else {
-                            return;
-                        };
-                        let send_label = provider.publication_label(published.is_some());
-                        publish = ui
-                            .add_enabled(
-                                valid && published != Some(&self.content.body),
-                                Button::new(send_label).min_size(vec2(150., 36.)),
-                            )
-                            .on_hover_text(tooltip)
-                            .clicked();
-                        if ui.available_width() > 265. {
-                            ui.label(RichText::new(hint).size(12.).color(MUTED));
-                        }
-                    });
-                });
-            });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.buttons(ui))
+                        .inner
+                })
+                .inner
+            })
+            .inner;
         egui::Panel::top("heading")
             .resizable(false)
             .frame(
@@ -664,13 +763,59 @@ impl eframe::App for Editor {
                             .show(ui, |ui| self.body(ui));
                     });
             });
+        if save {
+            action = Some(Action::save(self.review_choice));
+        }
         if cancel {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if (save || publish) && !self.content.body.trim().is_empty() {
-            match self.submit(publish) {
+        } else if let Some(action) = action
+            && !self.content.body.trim().is_empty()
+        {
+            match self.submit(action) {
                 Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                 Err(e) => self.error = format!("Enregistrement impossible. {e:#}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_new_and_already_included_comments_default_to_the_review() -> Result<()> {
+        let mut content: Content = serde_json::from_value(json!({
+            "creating": true, "read_only": false, "editable": true,
+            "title": "Titre", "destination": "main.rs:2", "url": "", "body": "Texte"
+        }))?;
+        assert_eq!(content.review_choice(), None);
+        for provider in [Provider::GitLab, Provider::GitHub] {
+            content.provider = Some(provider);
+            content.creating = true;
+            content.pending_count = 0;
+            content.in_review = false;
+            content.published_body = None;
+            assert_eq!(content.review_choice(), Some(true));
+            content.pending_count = 2;
+            assert_eq!(content.review_choice(), Some(true));
+
+            content.creating = false;
+            assert_eq!(content.review_choice(), Some(false));
+            content.in_review = true;
+            assert_eq!(content.review_choice(), Some(true));
+
+            content.published_body = Some("Publié".into());
+            assert_eq!(content.review_choice(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saving_never_finishes_or_publishes() {
+        assert_eq!(Action::save(None), Action::Draft);
+        assert_eq!(Action::save(Some(false)), Action::Draft);
+        assert_eq!(Action::save(Some(true)), Action::Add);
     }
 }

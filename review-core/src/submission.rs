@@ -21,7 +21,7 @@ struct Item {
     title: String,
     destination: String,
     body: String,
-    #[serde(skip)]
+    #[serde(default)]
     checked: bool,
 }
 
@@ -48,12 +48,12 @@ impl Decision {
     }
 }
 
-pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -> Result<()> {
+fn content_for_review(review: &Review) -> Result<Content> {
     let provider = review
         .provider
         .context("Choisis une PR GitHub ou une MR GitLab.")?;
     let mut seen = HashSet::new();
-    let content = Content {
+    let mut content = Content {
         provider,
         url: review.url.clone(),
         head: review.head.clone(),
@@ -83,10 +83,17 @@ pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -
                 title: draft.title.clone(),
                 destination: draft.destination.clone(),
                 body: draft.body.clone(),
-                checked: false,
+                checked: review.in_review(draft),
             })
             .collect(),
     };
+    // Keep the list stable while the reviewer checks and unchecks items.
+    content.drafts.sort_by_key(|draft| !draft.checked);
+    Ok(content)
+}
+
+pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -> Result<()> {
+    let content = content_for_review(review)?;
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--zed-submit")
         .current_dir(&review.folder)
@@ -163,6 +170,14 @@ struct Submission {
 }
 
 impl Submission {
+    fn selected_count(&self) -> usize {
+        self.content
+            .drafts
+            .iter()
+            .filter(|item| item.checked)
+            .count()
+    }
+
     fn heading(&mut self, ui: &mut Ui) {
         let provider = self.content.provider;
         ui.horizontal(|ui| {
@@ -237,18 +252,16 @@ impl Submission {
         ui.colored_label(MUTED, help);
         ui.horizontal(|ui| {
             let total = self.content.drafts.len();
-            let count = self
-                .content
-                .drafts
-                .iter()
-                .filter(|item| item.checked)
-                .count();
-            appearance::title(ui, "Brouillons à publier", 15.);
+            let count = self.selected_count();
+            appearance::title(ui, "Brouillons dans la revue", 15.);
             ui.label(
-                RichText::new(format!("{count} / {total}"))
+                RichText::new(format!("{count} sur {total}"))
                     .font(semibold(14.))
                     .color(ACCENT),
             );
+            if count < total && ui.available_width() > 425. {
+                ui.colored_label(MUTED, "Les autres brouillons restent locaux.");
+            }
             if total > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let all = count == total;
@@ -354,13 +367,7 @@ impl Submission {
             ui.colored_label(WARN, &self.error);
         }
         let has_summary = !self.summary.trim().is_empty();
-        let count = self
-            .content
-            .drafts
-            .iter()
-            .filter(|item| item.checked)
-            .count()
-            + usize::from(has_summary);
+        let count = self.selected_count() + usize::from(has_summary);
         let missing_summary = required && !has_summary;
         let valid = !missing_summary && (self.decision != Decision::Comment || count > 0);
         let label = match self.decision {
@@ -435,5 +442,73 @@ impl eframe::App for Submission {
                 Err(error) => self.error = format!("Connexion à Zed interrompue. {error}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Draft, Handoff, Target};
+
+    #[test]
+    fn only_pending_drafts_are_preselected_across_the_dialog_pipe() -> Result<()> {
+        let draft = |id: &str| Draft {
+            id: id.into(),
+            target: Some(Target::General),
+            ..Draft::default()
+        };
+        let mut review = Review {
+            folder: Default::default(),
+            runtime: Default::default(),
+            url: "https://github.com/acme/demo/pull/42".into(),
+            provider: Some(Provider::GitHub),
+            head: String::new(),
+            base: String::new(),
+            warning: String::new(),
+            link: Handoff::default(),
+            drafts: vec![
+                draft("imported"),
+                draft("added"),
+                draft("sent"),
+                draft("uncertain"),
+            ],
+        };
+        review
+            .link
+            .receipts
+            .insert("sent".into(), Some("71".into()));
+        review.link.receipts.insert("uncertain".into(), None);
+        let fresh = content_for_review(&review)?;
+        assert_eq!(fresh.drafts.len(), 2);
+        assert!(fresh.drafts.iter().all(|draft| !draft.checked));
+        review.link.pending.insert("added".into());
+        let mut pipe = Vec::new();
+        write_line(&mut pipe, &content_for_review(&review)?)?;
+        let mut dialog: Content = serde_json::from_slice(&pipe)?;
+        assert!(dialog.uncertain);
+        assert_eq!(
+            dialog
+                .drafts
+                .iter()
+                .map(|item| (item.id.as_str(), item.checked))
+                .collect::<Vec<_>>(),
+            [("added", true), ("imported", false)]
+        );
+
+        // Cancelling the dialog discards its temporary selection only.
+        for item in &mut dialog.drafts {
+            item.checked = !item.checked;
+        }
+        let reopened = content_for_review(&review)?;
+        assert_eq!(
+            reopened
+                .drafts
+                .iter()
+                .filter(|item| item.checked)
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            ["added"]
+        );
+        Ok(())
     }
 }

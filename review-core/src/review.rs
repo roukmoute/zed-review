@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use source::Provider;
 
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -64,6 +64,10 @@ struct Handoff {
     note_ids: BTreeMap<String, u64>,
     #[serde(default)]
     manual: Vec<Manual>,
+    // Only explicit local choices join the next submission. Imports never
+    // supply this set, even when they append drafts to an active review.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pending: BTreeSet<String>,
     // Retain receipts across filters and rounds. None means a POST was
     // attempted but its outcome is unknown, so a retry could duplicate it.
     receipts: BTreeMap<String, Option<String>>,
@@ -278,6 +282,7 @@ impl Draft {
             Some(Some(_)) => "Publié",
             Some(None) => "Envoi incertain, vérifier sur la plateforme",
             None if self.target.is_none() => "Ancre ou fil introuvable, lecture seule",
+            None if link.pending.contains(&self.id) => "Brouillon · Dans la revue",
             None if link.edits.contains_key(&self.id) => "Brouillon modifié",
             None => "Brouillon",
         }
@@ -496,6 +501,29 @@ impl Review {
             && !self.link.receipts.contains_key(&draft.id)
     }
 
+    fn in_review(&self, draft: &Draft) -> bool {
+        self.link.pending.contains(&draft.id) && self.available(draft)
+    }
+
+    fn pending_count(&self) -> usize {
+        self.drafts
+            .iter()
+            .filter(|draft| self.in_review(draft))
+            .count()
+    }
+
+    fn set_pending(&mut self, draft: &Draft, included: bool) -> Result<bool> {
+        if included {
+            ensure!(
+                self.available(draft),
+                "Ce commentaire ne peut pas rejoindre la revue."
+            );
+            Ok(self.link.pending.insert(draft.id.clone()))
+        } else {
+            Ok(self.link.pending.remove(&draft.id))
+        }
+    }
+
     fn editable(&self, draft: &Draft) -> bool {
         draft.target.is_some() && draft.visible(&self.link)
     }
@@ -562,7 +590,7 @@ impl Review {
         })
     }
 
-    fn save_new(folder: &Path, draft: &Draft, body: &str) -> Result<()> {
+    fn save_new(folder: &Path, draft: &Draft, body: &str, in_review: bool) -> Result<()> {
         let _lock = engine::acquire_review(folder)?;
         let mut current = Self::load(folder)?;
         let Some(Target::Inline { path, start, end }) = &draft.target else {
@@ -590,6 +618,7 @@ impl Review {
                 && !saved.editor.is_symlink(),
             "La revue ou le fichier a changé. Rouvre le commentaire dans Zed."
         );
+        current.set_pending(&saved, in_review)?;
         current.link.manual.push(manual);
         current.link.save(folder)
     }
@@ -652,12 +681,13 @@ impl Review {
             body == editor_body(buffer),
             "Le fichier du brouillon a changé sur le disque. Vérifie son contenu."
         );
-        current.save_body(draft, body)
+        current.save_body(draft, body, false)
     }
 
-    fn save_dialog(folder: &Path, draft: &Draft, body: &str) -> Result<()> {
+    fn save_dialog(folder: &Path, draft: &Draft, body: &str, in_review: bool) -> Result<()> {
         let _lock = engine::acquire_review(folder)?;
-        let current = Self::current(folder, draft)?;
+        let mut current = Self::current(folder, draft)?;
+        let selection_changed = current.set_pending(draft, in_review)?;
         // The optional Markdown tab may contain an edit we have not seen.
         // Never create a scratch file just to use the graphical editor.
         draft.check_markdown()?;
@@ -665,11 +695,12 @@ impl Review {
             current.ensure_editor(&draft.editor)?;
             engine::write_atomic(&draft.editor, format!("{body}\n").as_bytes())?;
         }
-        current.save_body(draft, body.to_owned())
+        current.save_body(draft, body.to_owned(), selection_changed)
     }
 
-    fn save_body(mut self, draft: &Draft, body: String) -> Result<()> {
-        if body != draft.body {
+    fn save_body(mut self, draft: &Draft, body: String, selection_changed: bool) -> Result<()> {
+        let changed = body != draft.body;
+        if changed {
             if let Some(published) = &draft.published {
                 if body == published.body {
                     self.link.corrections.remove(&draft.id);
@@ -679,6 +710,8 @@ impl Review {
             } else {
                 self.link.edits.insert(draft.id.clone(), body);
             }
+        }
+        if changed || selection_changed {
             self.link.save(&self.folder)?;
         }
         Ok(())
@@ -708,6 +741,10 @@ impl Review {
         ensure!(
             current.available(&latest),
             "Brouillon déjà envoyé ou indisponible."
+        );
+        ensure!(
+            !current.in_review(&latest),
+            "Ce brouillon fait partie de la revue. Utilise « Envoyer la revue… »."
         );
         latest.check_editor(provider)?;
         let destination = current.destination(None)?;
@@ -743,6 +780,7 @@ impl Review {
     }
 
     fn record_publication(&mut self, draft: &Draft, receipt: String, note_id: Option<u64>) {
+        self.link.pending.remove(&draft.id);
         self.link.receipts.insert(draft.id.clone(), Some(receipt));
         if let Some(note) = note_id {
             self.link.note_ids.insert(draft.id.clone(), note);

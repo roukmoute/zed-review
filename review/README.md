@@ -18,6 +18,14 @@ Use the [installation guide](../.github/README.md#get-started) for the download 
 - To update, quit Zed Review. Replace the app in Applications on macOS, extract into a fresh folder on Windows, or run the new installer on Linux. All three keep the existing profile and reviews.
 - To uninstall, delete the macOS app or the extracted Windows folder. On Linux, delete `zed-review.app` from the default location above, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
 
+## Prepare a review on GitHub or GitLab
+
+From version 0.3.0, **Démarrer une revue** and **Ajouter à la revue** save a local selection alongside the drafts for the current snapshot. Saving, editing or reopening these drafts makes no request to publish or create a remote pending review. A new revision has a separate selection. Local Git snapshots still support drafts and Markdown export.
+
+- Use the square plus on a draft card to include it without editing. A blue **Brouillon · Dans la revue** card has a square minus that removes it from the selection while retaining the text. To send a comment by itself, remove it from the selection first.
+- Click **Terminer la revue…** in the editor to save and review the selection, or open **Envoyer la revue…** from the toolbar. Check the comments you want to send. Cancelling leaves the previously saved selection intact.
+- A successful send ends the review. Unchecked drafts remain local for later. If sending stops partway through, confirmed publications are excluded from retries. Check the remote conversation before retrying an uncertain send.
+
 ## Send a GitHub review
 
 Sign in with GitHub CLI using `gh auth login --hostname github.com`. Check the active account with `gh auth status`. Open the URL of an open pull request, for example `zed-review https://github.com/owner/project/pull/42`. You can reopen a GitHub review from 0.1.0 without losing its drafts. Saving, opening or importing a review never sends anything.

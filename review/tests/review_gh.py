@@ -26,7 +26,9 @@ if method == "GET":
 body = json.load(sys.stdin)
 with (home / "log").open("a") as log:
     print(json.dumps([method, endpoint, body]), file=log)
-if (home / "reject").exists():
+if (home / "reject").exists() or (
+    endpoint == "pulls/42/reviews" and (home / "reject-review").exists()
+):
     print('HTTP/2.0 422 Unprocessable Entity\n\n{}')
     sys.exit(1)
 if (home / "lost").exists():

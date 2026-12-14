@@ -227,6 +227,7 @@ struct ReviewActions {
     group_id: usize,
     arguments: Vec<serde_json::Value>,
     available: bool,
+    in_review: bool,
     editable: bool,
     published: bool,
     modified: bool,
@@ -241,9 +242,9 @@ impl ReviewActions {
             arguments: vec![
                 data.get("runId")?.as_str()?.into(),
                 data.get("draftId")?.as_str()?.into(),
-                false.into(),
             ],
             available: data.get("available")?.as_bool()?,
+            in_review: data["inReview"] == true,
             editable: data["editable"] == true,
             published: data["published"] == true,
             modified: data["modified"] == true,
@@ -251,9 +252,11 @@ impl ReviewActions {
     }
 
     fn buttons(&self, editor: WeakEntity<Editor>) -> impl IntoElement {
+        const TOGGLE_PENDING: &str = "zed-review.togglePending";
         let action = |command: &'static str, icon, title: &'static str| {
             let editor = editor.clone();
-            let arguments = self.arguments.clone();
+            let mut arguments = self.arguments.clone();
+            arguments.push((command == TOGGLE_PENDING && !self.in_review).into());
             IconButton::new((command, self.group_id), icon)
                 .icon_size(IconSize::Small)
                 .tooltip(ui::Tooltip::text(title))
@@ -296,7 +299,7 @@ impl ReviewActions {
                     },
                 ))
             })
-            .when(self.available, |row| {
+            .when(self.available && !self.in_review, |row| {
                 row.child(action(
                     "zed-review.publish",
                     IconName::Send,
@@ -306,6 +309,21 @@ impl ReviewActions {
                         "Publier immédiatement ce commentaire sur GitLab"
                     },
                 ))
+            })
+            .when(self.available || self.in_review, |row| {
+                row.child(if self.in_review {
+                    action(
+                        TOGGLE_PENDING,
+                        IconName::SquareMinus,
+                        "Retirer de la revue et conserver le brouillon",
+                    )
+                } else {
+                    action(
+                        TOGGLE_PENDING,
+                        IconName::SquarePlus,
+                        "Ajouter à la revue sans publier",
+                    )
+                })
             })
             .when(self.published && self.modified, |row| {
                 row.child(action(
@@ -339,7 +357,11 @@ impl DiagnosticBlock {
         let max_width = bcx.em_width * 120.;
 
         let (background_color, border_color) = match self.severity {
-            _ if self.review.as_ref().is_some_and(|r| r.modified) => {
+            _ if self
+                .review
+                .as_ref()
+                .is_some_and(|r| r.modified || r.in_review) =>
+            {
                 (status_colors.info.opacity(0.10), status_colors.info)
             }
             _ if self.review.as_ref().is_some_and(|r| r.published) => {

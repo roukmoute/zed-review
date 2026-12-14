@@ -68,7 +68,7 @@ impl Draft {
             let status = self.status(&review.link);
             let icon = match status {
                 "Brouillon" => "🟡",
-                "Brouillon modifié" => "🔵",
+                "Brouillon modifié" | "Brouillon · Dans la revue" => "🔵",
                 "Publié" => "🟢",
                 "Publié · Modifications locales" => "🔵",
                 _ => "⚪",

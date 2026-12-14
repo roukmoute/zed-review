@@ -60,6 +60,52 @@ def server(binary, folder, env):
             proc.wait()
 
 
+def set_pending(binary, folder, env, include):
+    with server(binary, folder, env) as (send, read, commands):
+        toggle = "zed-review.togglePending"
+        assert toggle in commands
+        diagnostic = read()["params"]["diagnostics"][0]
+        card = diagnostic["data"]
+        assert card["inReview"] == (not include)
+        assert card["available"] == include
+        keys = [card["runId"], card["draftId"]]
+        send("textDocument/codeAction", {
+            "textDocument": {"uri": (folder / "checkout/invoice.js").as_uri()},
+            "range": diagnostic["range"], "context": {"diagnostics": []}}, 2)
+        actions = {a["command"]["command"]: a["command"] for a in read()["result"]}
+        assert actions[toggle]["arguments"] == [*keys, include]
+        assert ("zed-review.publish" in actions) == include
+        assert "zed-review.submit" in actions
+
+        if not include:
+            # A stale card from before inclusion must not bypass the review.
+            send("workspace/executeCommand", {
+                "command": "zed-review.publish", "arguments": [*keys, False]}, 3)
+            acknowledged = rejected = False
+            while not (acknowledged and rejected):
+                message = read()
+                if message.get("id") == 3:
+                    acknowledged = True
+                if message.get("method") == "window/showMessage":
+                    assert message["params"]["type"] == 1, message
+                    rejected = True
+
+        send("workspace/executeCommand", actions[toggle], 4)
+        while True:
+            message = read()
+            if message.get("method") == "textDocument/publishDiagnostics":
+                updated = message["params"]["diagnostics"][0]["data"]
+                assert updated["inReview"] == include
+                assert updated["available"] == (not include)
+                assert updated["editable"] and not updated["published"]
+                break
+            if message.get("method") == "window/showMessage":
+                assert message["params"]["type"] != 1, message
+        state = json.loads((folder / "zed.json").read_text())
+        assert state.get("pending", []) == ([card["draftId"]] if include else [])
+        assert not state["receipts"]
+
+
 def exercise(binary, home):
     tools = home / "bin"
     tools.mkdir()
@@ -103,6 +149,7 @@ else:
     run("--prepare-only", "--open", "../checkout", success=False)
     with server(binary, folder, env) as (send, read, commands):
         assert "zed-review.add" in commands and "zed-review.submit" not in commands
+        assert "zed-review.togglePending" not in commands
         card = read()["params"]["diagnostics"][0]
         assert card["range"]["start"]["line"] == 5
         assert card["data"]["editable"] and not card["data"]["available"]
@@ -134,6 +181,11 @@ else:
     payload.write_text(json.dumps(packet))
     run("--prepare-only", "--import", payload, success=False)
     assert original == (imported / "zed.json").read_bytes()
+    set_pending(binary, imported, env, True)
+    packet["comments"][-1] = dict(body="Autre commentaire.")
+    payload.write_text(json.dumps(packet))
+    assert run("--prepare-only", "--import", payload) == str(imported)
+    set_pending(binary, imported, env, False)
     with server(binary, imported, env) as (send, read, commands):
         assert "zed-review.submit" in commands
         data = read()["params"]["diagnostics"][0]["data"]
@@ -154,7 +206,7 @@ else:
     writes = (home / "sent").read_text().splitlines()
     assert len(writes) == 1 and json.loads(writes[0])["body"] == "Vérifie le montant."
     assert "Publié" in run("--export", imported.name)
-    print("PASS: independent local review, import, Markdown export, selection and explicit publication")
+    print("PASS: independent local review, import, Markdown export, pending review and explicit publication")
 
 
 if __name__ == "__main__":

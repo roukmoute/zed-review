@@ -71,8 +71,10 @@ By default a local review compares HEAD with its first parent. An independent ch
 1. Hover over the left margin and click **+**, drag it across several lines, or select code and click **+** on the selection.
 2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** (**Cmd+S** on macOS) saves a local draft. Click the pencil on a card to edit it.
 3. Reopen the library and choose **Copier en Markdown** to copy the review. The command line also supports `--list`, `--open ID` and `--export ID`.
-4. **Publier sur GitHub** or **Publier sur GitLab** sends one comment immediately. Its card stays visible. To correct it, click the pencil and then **Mettre à jour**.
-5. For a group of comments or a decision, click **Envoyer la revue…**. Select the drafts you want to send and choose **Commenter**, **Approuver** or **Demander des modifications**. All drafts start unchecked. The final button sends your selection immediately.
+4. On a GitHub pull request or GitLab merge request, leave **Démarrer une revue** checked when saving the first comment. New comments then default to **Ajouter à la revue**. Use the square plus or minus on a card to include or remove an existing draft. Imported comments start outside the selection.
+5. **Terminer la revue…** saves the current draft and opens the same chooser as **Envoyer la revue…** in the toolbar. Included drafts appear first, already checked. Choose **Commenter**, **Approuver** or **Demander des modifications**. Only the final send button publishes this selection. Cancel to continue later.
+
+To keep a draft separate, uncheck the review option and save. This also exposes **Publier sur GitHub** or **Publier sur GitLab** for sending one comment immediately. Published cards stay visible. To correct one, click the pencil and then **Mettre à jour**.
 
 ![GitHub review dialog with one selected draft and a request for changes](../review/github.png)
 

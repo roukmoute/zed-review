@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from smoke import server
+from smoke import server, set_pending
 
 
 URL = "https://github.com/team/project/pull/42"
@@ -98,6 +98,9 @@ def exercise(binary, home):
     log = home / "writes"
     corrected = "Vérifie aussi le cas où le montant est nul."
 
+    set_pending(binary, folder, env, True)
+    set_pending(binary, folder, env, False)
+    assert not log.exists()
     with server(binary, folder, env) as (send, read, commands):
         assert "zed-review.submit" in commands
         initial = read()["params"]["diagnostics"]
@@ -114,7 +117,9 @@ def exercise(binary, home):
             return {a["command"]["command"]: a["title"] for a in response["result"]}
 
         assert "Publier sur GitHub" in actions(10)["zed-review.publish"]
-        assert "zed-review.publish" not in actions(11, only=["quickfix"])
+        filtered = actions(11, only=["quickfix"])
+        assert "zed-review.publish" not in filtered
+        assert "zed-review.togglePending" not in filtered
 
         def execute(request_id, command, card, success=True):
             send("workspace/executeCommand", {"command": "zed-review." + command,

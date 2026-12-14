@@ -225,6 +225,14 @@ impl Batch {
                     )
                 })?;
         }
+        // Unchecked drafts stay local, outside the next review. Do this only
+        // after every send succeeded so a partial failure can be resumed.
+        if !review.link.pending.is_empty() {
+            review.link.pending.clear();
+            review.link.save(folder).context(
+                "Envoi confirmé. Impossible de réinitialiser la sélection des brouillons.",
+            )?;
+        }
         let status = match self.decision {
             Decision::Comment => "Statut inchangé.",
             Decision::Approve => &format!("{} approuvée.", provider.noun()),
@@ -247,6 +255,38 @@ mod tests {
     use crate::{Proposal, launcher, source};
     use serde_json::{Value, json};
     use std::{env, fs, os::unix::fs::PermissionsExt, process::Command};
+
+    fn check_manual_drafts(folder: &Path) -> Result<()> {
+        let review = Review::load(folder)?;
+        let first = review.new_draft("invoice.js", 5, 6)?;
+        let separate = review.new_draft("invoice.js", 5, 6)?;
+        Review::save_new(folder, &first, "First comment", true)?;
+        Review::save_new(folder, &separate, "Separate comment", false)?;
+        let review = Review::load(folder)?;
+        let draft = review.latest_draft(&first)?;
+        assert_eq!(review.pending_count(), 1);
+        assert!(review.in_review(draft));
+        assert!(!review.in_review(review.latest_draft(&separate)?));
+        let error = Review::publish(folder, draft, &review.base, &review.head)
+            .err()
+            .context("A staged draft was published individually")?;
+        assert!(error.to_string().contains("fait partie de la revue"));
+        review.open_editor(draft)?;
+        fs::write(&draft.editor, "Edited in Markdown\n")?;
+        review.save_editor(draft, "Edited in Markdown\n")?;
+
+        let review = Review::load(folder)?;
+        let edited = review.latest_draft(&first)?;
+        assert!(review.in_review(edited));
+        assert_eq!(edited.body, "Edited in Markdown");
+        Review::save_dialog(folder, edited, &edited.body, false)?;
+        let review = Review::load(folder)?;
+        assert_eq!(review.pending_count(), 0);
+        assert_eq!(review.latest_draft(&first)?.body, "Edited in Markdown");
+        assert!(review.link.receipts.is_empty());
+        assert!(!Path::new("log").exists());
+        Ok(())
+    }
 
     #[test]
     fn github_batch() -> Result<()> {
@@ -276,6 +316,13 @@ mod tests {
         assert_eq!(env::var_os("PATH"), env::var_os("HOME"));
         let demo = launcher::demo()?;
         let session = engine::load_review(&demo)?;
+        check_manual_drafts(&source::import(
+            &demo.join("checkout"),
+            None,
+            Some("https://github.com/acme/demo/pull/41"),
+            &session.base,
+            &session.head,
+        )?)?;
         let url = "https://github.com/acme/demo/pull/42";
         let folder = source::import(
             &demo.join("checkout"),
@@ -290,19 +337,22 @@ mod tests {
             "base":{"sha":review.base}, "head":{"sha":review.head}
         });
         fs::write("pr.json", serde_json::to_vec(&metadata)?)?;
-        for body in ["selected", "unselected"] {
+        for body in ["selected", "unselected", "later"] {
             review
                 .link
                 .imports
                 .push(serde_json::from_value::<Proposal>(json!({"body":body}))?);
         }
         review.link.save(&folder)?;
-        let first = Review::load(&folder)?
-            .drafts
-            .first()
-            .context("missing draft")?
-            .id
-            .clone();
+        let mut review = Review::load(&folder)?;
+        let [first, other, later] = review.drafts.as_slice() else {
+            anyhow::bail!("unexpected number of imported drafts");
+        };
+        let first = first.id.clone();
+        let other = other.id.clone();
+        let later = later.id.clone();
+        review.link.pending.extend([first.clone(), other.clone()]);
+        review.link.save(&folder)?;
         let submit = |decision, summary: &str, ids: Vec<String>| -> Result<String> {
             let current = Review::load(&folder)?;
             let selection = Selection {
@@ -316,19 +366,22 @@ mod tests {
         assert!(submit(Decision::RequestChanges, "  ", vec![first.clone()]).is_err());
         assert!(submit(Decision::Approve, "", vec![first.clone()]).is_err());
         assert!(!Path::new("log").exists());
+        assert_eq!(Review::load(&folder)?.link.pending, review.link.pending);
 
         metadata["user"]["id"] = json!(8);
         fs::write("pr.json", serde_json::to_vec(&metadata)?)?;
         submit(Decision::RequestChanges, "Add a test", vec![first.clone()])?;
         assert!(submit(Decision::Comment, "", vec![first]).is_err());
         let current = Review::load(&folder)?;
+        assert!(current.link.pending.is_empty());
         assert_eq!(
             current
                 .drafts
                 .iter()
                 .filter(|d| current.available(d))
-                .count(),
-            1
+                .map(|d| &d.id)
+                .collect::<Vec<_>>(),
+            [&other, &later]
         );
         let summary = current
             .drafts
@@ -336,7 +389,7 @@ mod tests {
             .find(|d| d.body == "Add a test")
             .context("missing summary")?;
         assert!(summary.published.is_some());
-        Review::save_dialog(&folder, summary, "Two tests")?;
+        Review::save_dialog(&folder, summary, "Two tests", false)?;
         Review::publish(&folder, summary, &current.base, &current.head)?;
         submit(Decision::Approve, "", vec![])?;
         submit(Decision::Comment, "Looks good", vec![])?;
@@ -367,15 +420,26 @@ mod tests {
             ])
         );
 
+        let mut current = Review::load(&folder)?;
+        current.link.pending.extend([other.clone(), later.clone()]);
+        current.link.save(&folder)?;
         fs::write("reject", "")?;
-        assert!(submit(Decision::RequestChanges, "Retry", vec![]).is_err());
+        assert!(submit(Decision::Comment, "", vec![other.clone()]).is_err());
+        assert_eq!(Review::load(&folder)?.link.pending, current.link.pending);
+        fs::remove_file("reject")?;
+
+        fs::write("reject-review", "")?;
+        assert!(submit(Decision::RequestChanges, "Retry", vec![other.clone()]).is_err());
         let current = Review::load(&folder)?;
+        assert_eq!(current.link.pending, BTreeSet::from([later]));
+        assert!(submit(Decision::Comment, "", vec![other]).is_err());
         assert_eq!(
             current.link.receipts.get(&current.decision_key()),
             Some(&Some("approve".into()))
         );
-        fs::remove_file("reject")?;
+        fs::remove_file("reject-review")?;
         submit(Decision::RequestChanges, "Retry", vec![])?;
+        assert!(Review::load(&folder)?.link.pending.is_empty());
         fs::write("lost", "")?;
         assert!(submit(Decision::Approve, "Done", vec![]).is_err());
         fs::remove_file("lost")?;

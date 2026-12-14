@@ -17,6 +17,7 @@ const ADD: &str = "zed-review.add";
 const PUBLISH: &str = "zed-review.publish";
 const UPDATE: &str = "zed-review.update";
 const SUBMIT: &str = "zed-review.submit";
+const TOGGLE_PENDING: &str = "zed-review.togglePending";
 const OPEN: &str = "zed-review.open";
 const PREVIEW: &str = "zed-review.preview";
 const EDIT: &str = "zed-review.edit";
@@ -89,7 +90,8 @@ impl Review {
     }
 
     fn arguments(&self, draft: &Draft, command: &str) -> Value {
-        json!([self.link.run_id, draft.id, command == OPEN])
+        let flag = command == OPEN || (command == TOGGLE_PENDING && !self.in_review(draft));
+        json!([self.link.run_id, draft.id, flag])
     }
 
     fn diagnostics(&self) -> BTreeMap<String, Vec<Value>> {
@@ -105,7 +107,8 @@ impl Review {
                 "range":range(end,end,0), "source":"Zed Review", "severity":2,
                 "message":{"kind":"markdown","value": draft.card(self).markdown},
                 "data":{"runId": self.link.run_id, "draftId": draft.id, "provider": self.provider,
-                    "available": self.available(draft),
+                    "available": self.available(draft) && !self.in_review(draft),
+                    "inReview": self.in_review(draft),
                     "editable": self.editable(draft), "published": draft.published.is_some(), "modified": draft.modified()}
             }));
         }
@@ -162,7 +165,12 @@ impl Review {
                     && let Some(provider) = self.provider
                 {
                     if self.available(draft) {
-                        action(PUBLISH, &provider.publication_label(false));
+                        if self.in_review(draft) {
+                            action(TOGGLE_PENDING, "Retirer de la revue");
+                        } else {
+                            action(TOGGLE_PENDING, "Ajouter à la revue");
+                            action(PUBLISH, &provider.publication_label(false));
+                        }
                     } else if draft.modified() {
                         action(UPDATE, &provider.publication_label(true));
                     }
@@ -173,7 +181,12 @@ impl Review {
             }
         }
         if self.provider.is_some() && line_count > 0 {
-            let title = "Zed Review · Envoyer la revue…";
+            let count = self.pending_count();
+            let title = if count == 0 {
+                "Zed Review · Envoyer la revue…".to_owned()
+            } else {
+                format!("Zed Review · Terminer la revue ({count})…")
+            };
             actions.push(json!({"title":title,"kind":"quickfix",
                 "command":{"title":title,"command":SUBMIT,"arguments":[self.link.run_id]}}));
         }
@@ -342,19 +355,7 @@ impl Server<'_> {
                 args == &json!([review.link.run_id]) || (self.native_gutter && args == &json!([])),
                 "La revue a changé."
             );
-            ensure!(
-                review.provider.is_some(),
-                "Choisis une PR GitHub ou une MR GitLab."
-            );
-            ensure!(
-                self.dialog.is_none() && self.choosing.is_none(),
-                "Termine d’abord l’action en cours."
-            );
-            self.check_review_buffers()?;
-            let version = review.version()?;
-            submission::open(review, self.choices.clone())?;
-            self.choosing = Some(version);
-            return Ok(());
+            return self.open_submission();
         }
         ensure!(args[0] == review.link.run_id, "La revue a changé.");
         if params["command"] == ADD {
@@ -392,11 +393,25 @@ impl Server<'_> {
                     json!({"uri":file, "takeFocus":true, "selection":range(line,line,0)}),
                 )
             }
+            Some(TOGGLE_PENDING) => {
+                self.check_dialog(draft)?;
+                ensure!(
+                    self.choosing.is_none(),
+                    "Termine d’abord l’envoi de la revue."
+                );
+                ensure!(
+                    review.available(draft) && args == &review.arguments(draft, TOGGLE_PENDING),
+                    "La sélection de ce brouillon a changé."
+                );
+                self.check_buffers(review, draft)?;
+                Review::save_dialog(self.folder, draft, &draft.body, !review.in_review(draft))?;
+                return self.reload();
+            }
             Some(PUBLISH) => {
                 let valid = args == &review.arguments(draft, PUBLISH);
                 ensure!(valid, "Commande de publication invalide.");
                 ensure!(
-                    review.available(draft),
+                    review.available(draft) && !review.in_review(draft),
                     "Ce commentaire ne peut plus être publié."
                 );
                 return self.publish_one(draft.clone());
@@ -439,6 +454,19 @@ impl Server<'_> {
             self.dirty.is_empty(),
             "Le texte local a changé. Vérifie les modifications avant de continuer."
         );
+        Ok(())
+    }
+
+    fn open_submission(&mut self) -> Result<()> {
+        ensure!(
+            self.dialog.is_none() && self.choosing.is_none() && self.publishing.is_none(),
+            "Termine d’abord l’action en cours."
+        );
+        self.check_review_buffers()?;
+        let review = self.review.as_ref().context("Revue indisponible.")?;
+        let version = review.version()?;
+        submission::open(review, self.choices.clone())?;
+        self.choosing = Some(version);
         Ok(())
     }
 
@@ -527,15 +555,16 @@ impl Server<'_> {
         Ok(())
     }
 
-    fn save_dialog(&mut self, body: String) -> Result<()> {
+    fn save_dialog(&mut self, body: String, action: editor::Action) -> Result<()> {
         let review = self.review.as_ref().context("Revue indisponible.")?;
         let dialog = self.dialog.as_ref().context("Éditeur fermé.")?;
         let draft = &dialog.draft;
         self.check_buffers(review, draft)?;
+        let included = matches!(action, editor::Action::Add | editor::Action::Finish);
         if dialog.creating {
-            Review::save_new(self.folder, draft, &body)?;
+            Review::save_new(self.folder, draft, &body, included)?;
         } else {
-            Review::save_dialog(self.folder, draft, &body)?;
+            Review::save_dialog(self.folder, draft, &body, included)?;
         }
         let mut saved = draft.clone();
         saved.body = body;
@@ -551,22 +580,24 @@ impl Server<'_> {
 
     fn editor_event(&mut self, event: editor::Event) -> Result<()> {
         match event {
-            editor::Event::Save(body, reply) => {
+            editor::Event::Save(body, action, reply) => {
                 // A failed save keeps the user's text in the editor for recovery.
-                let _ = reply.send(self.save_dialog(body).map_err(|e| format!("{e:#}")));
+                reply.send(self.save_dialog(body, action).map_err(|e| format!("{e:#}")))?;
             }
             editor::Event::Closed(result) => {
                 let saved = self.dialog.take().context("Éditeur fermé.")?.draft;
-                if result? {
-                    // Only the explicit Publish button returns true after a
-                    // successful save. Ctrl+S and closing the editor stay local.
-                    let review = self.review.as_ref().context("Revue indisponible.")?;
-                    let current = review.latest_draft(&saved)?;
-                    ensure!(
-                        current.published == saved.published,
-                        "Ce commentaire a déjà été envoyé."
-                    );
-                    self.publish_one(current.clone())?;
+                match result? {
+                    Some(editor::Action::Finish) => self.open_submission()?,
+                    Some(editor::Action::Publish) => {
+                        let review = self.review.as_ref().context("Revue indisponible.")?;
+                        let current = review.latest_draft(&saved)?;
+                        ensure!(
+                            current.published == saved.published,
+                            "Ce commentaire a déjà été envoyé."
+                        );
+                        self.publish_one(current.clone())?;
+                    }
+                    Some(editor::Action::Draft | editor::Action::Add) | None => {}
                 }
             }
         }
@@ -669,7 +700,7 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
         let session = engine::load_review(folder)?;
         let mut commands = vec![OPEN, PREVIEW, EDIT, MARKDOWN, ADD];
         if session.provider().is_some() {
-            commands.extend([PUBLISH, UPDATE, SUBMIT]);
+            commands.extend([PUBLISH, UPDATE, SUBMIT, TOGGLE_PENDING]);
         }
         json!({"textDocumentSync":{"openClose":true,"change":1,"save":true},
             "experimental":{"zedReviewGutter":native_gutter},
