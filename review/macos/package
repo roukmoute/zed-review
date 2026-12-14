@@ -89,6 +89,10 @@ def verify(app, stage, version):
 
     if review("--version") != f"{NAME} {version}":
         raise SystemExit("Packaged version mismatch.")
+    settings = home / "Editor Profile/config/settings.json"
+    if settings.read_bytes() != (ROOT / "review/settings.json").read_bytes():
+        raise SystemExit("Packaged review settings differ from the expected defaults.")
+    settings.write_text('{"auto_update":false}\n')
     folder = Path(review("--demo", "--prepare-only"))
     expected = (home / "Review Data/reviews").resolve()
     if folder.parent != expected or not (folder / "checkout/invoice.js").is_file():
@@ -97,6 +101,8 @@ def verify(app, stage, version):
         raise SystemExit("Packaged review library failed the demo check.")
     if Path(review("--open", folder.name, "--prepare-only")) != folder:
         raise SystemExit("Packaged review could not reopen the saved demo.")
+    if settings.read_text() != '{"auto_update":false}\n':
+        raise SystemExit("Launcher overwrote the custom editor profile.")
 
 
 def package(bin_dir, output):

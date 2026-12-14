@@ -77,8 +77,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, runner: macos-15, arch: aarch64, jobs: 2 }
-          - { os: macos, runner: macos-15-intel, arch: x86_64, jobs: 3 }
+          - { os: macos, runner: macos-26, arch: aarch64, jobs: 2 }
+          - { os: macos, runner: macos-26-intel, arch: x86_64, jobs: 3 }
           - { os: windows, runner: windows-2025, arch: x86_64, jobs: 3 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 245

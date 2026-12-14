@@ -82,11 +82,16 @@ def verify_archive(archive, stage):
                                f"{process.stderr.decode('utf-8', 'replace')}")
         return process.stdout.decode("utf-8").strip()
 
-    if not run("app/bin/zed.exe", "--version").startswith("Zed "):
+    cli_version, _, editor = run("app/bin/zed.exe", "--version").partition(" – ")
+    if not cli_version.startswith("Zed ") or not Path(editor).samefile(directory / "app/Zed.exe"):
         raise RuntimeError("The bundled CLI could not locate the editor")
     version = run("zed-review.exe", "--version")
     if not version.startswith("Zed Review "):
         raise RuntimeError("Unexpected launcher version output")
+    settings = profile / "config/settings.json"
+    if settings.read_bytes() != (HERE.parent / "settings.json").read_bytes():
+        raise RuntimeError("Packaged review settings differ from the expected defaults")
+    settings.write_text('{"auto_update":false}\n')
     prepared = Path(run("zed-review.exe", "--demo", "--prepare-only"))
     if not re.fullmatch("[0-9a-f]{32}", prepared.name) or not prepared.samefile(
         data / "reviews" / prepared.name
@@ -96,7 +101,11 @@ def verify_archive(archive, stage):
         raise RuntimeError("Demo is missing after reopening the library")
     if "Montant de la facture" not in run("zed-review.exe", "--export", prepared.name):
         raise RuntimeError("The demo comment was not exported")
-    print(f"{version}: editor discovery, demo, list and export passed")
+    if Path(run("zed-review.exe", "--open", prepared.name, "--prepare-only")) != prepared:
+        raise RuntimeError("Packaged review could not reopen the saved demo")
+    if settings.read_text() != '{"auto_update":false}\n':
+        raise RuntimeError("Launcher overwrote the custom editor profile")
+    print(f"{version}: editor discovery, demo, list, export and profile checks passed")
 
 
 def package(bin_dir, output):
