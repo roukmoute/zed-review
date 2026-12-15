@@ -20,12 +20,19 @@ Use the [installation guide](../.github/README.md#get-started) for the download 
 
 ## Find a review
 
-Zed Review 0.4.0 opens on **Revues récentes** without contacting GitLab or GitHub. **Rouvrir** reopens the saved revision. To get the latest revision, click **GitLab** or **GitHub** and select a repository and a row. The **Revues** button in the editor opens the browser on the current repository when available. You can also run `zed-review --browse`.
+Zed Review opens on **Revues récentes** without contacting GitLab or GitHub. **Rouvrir** reopens the saved revision. To get the latest revision, click **GitLab** or **GitHub** and select a repository and a row. The **Revues** button in the editor opens the browser on the current repository when available. You can also run `zed-review --browse`.
 
 - Sign in with `glab auth login` or `gh auth login`. For a self-managed GitLab server, sign in with `glab auth login --hostname gitlab.example` and paste its HTTPS address in the top field. **Tous les projets** lists accessible merge requests across that server.
+- The repository picker hides forks identified by GitLab or GitHub. Reviews sent from a fork to the original repository still appear there. To open a fork itself, paste its URL.
 - Paste a repository URL to browse a project outside your membership list. A direct MR or PR link opens the review immediately. From a single project, type a number such as `!123` or `#42` into the search field and press Enter to open it.
 - The default list shows open requests by most recent activity. Choose a state, author, reviewer or assignee, label and target branch. Text and filters apply to the loaded rows. Use **Charger la suite** to load another page of 50. On GitLab, **Rechercher** also searches titles and descriptions on the server.
 - Closed and merged requests support local notes and export only. Opening a new snapshot requires the server to still provide the associated commits. A previously saved snapshot remains available from **Revues récentes**.
+
+### Reading a private repository
+
+The browser lists projects through the platform API. Opening a review also requires Git access to the code. Zed Review first uses your normal HTTPS configuration. If needed, it retries with the signed-in `glab` or `gh` account for that host, then tries SSH. The retry uses a temporary Git credential helper and leaves your global Git settings unchanged.
+
+On Linux and macOS, if the SSH server rejects the key, Zed Review checks for a different [Bitwarden SSH agent](https://bitwarden.com/help/ssh-agent/) at its standard location. To use it, enable the SSH agent in Bitwarden and unlock your vault. If you have configured a specific `IdentityAgent` or `IdentitiesOnly` in OpenSSH, those settings still apply.
 
 ## Prepare a review on GitHub or GitLab
 
@@ -122,7 +129,9 @@ Install Clang, binutils, jq and the [Zed Linux dependencies](https://zed.dev/doc
 
 ### Releases
 
-The [Zed Review workflow](../.github/workflows/zed-review.yml) tests the review engine on pushes and pull requests. A manual run builds packages for the selected platform or all four targets. The public downloads are two macOS disk images, a Windows installer and a Linux archive. The macOS and Windows ZIPs are intermediate build files. A run on `review` with all platforms and the draft option prepares a draft release once every package passes. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
+The [Zed Review workflow](../.github/workflows/zed-review.yml) tests the review engine on pushes and pull requests. A code push to `review` builds both macOS disk images. For a test build, open the matching [Actions run](https://github.com/roukmoute/zed-review/actions/workflows/zed-review.yml), download the artifact for your Mac and extract its DMG.
+
+Changing the version in `review-core/Cargo.toml` and both lockfiles also builds Windows and Linux and prepares a draft release when all four packages pass. Check the notes and publish the draft to make the direct links public. A manual run can build selected platforms or prepare a full draft on `review`. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
 
 ## Development
 

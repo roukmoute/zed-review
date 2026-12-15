@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,7 @@ GITHUB = "https://github.com/team/project/pull/42"
 # Besides returning the fake API responses, reject *any* other operation,
 # including writes, unexpected hosts or repository-local CLI configuration.
 CLIENT = """#!/usr/bin/env python3
+import os
 from pathlib import Path
 import sys
 
@@ -23,12 +25,65 @@ home = Path.home()
 client = Path(sys.argv[0]).name
 with (home / 'calls').open('a') as log:
     print(client, *sys.argv[1:], file=log)
+if sys.argv[1:] == ['auth', 'git-credential', 'get']:
+    host = 'gitlab.example' if client == 'glab' else 'github.com'
+    assert 'host=' + host in sys.stdin.read().splitlines()
+    if client == 'glab':
+        assert os.environ['GITLAB_HOST'] == host and 'GITLAB_TOKEN' not in os.environ
+    print('username=test')
+    print('password=fixture-only')
+    sys.exit(0)
 expected = {
     'glab': ['api', '--hostname', 'gitlab.example', 'projects/team%2Fgroup%2Fproject/merge_requests/12'],
     'gh': ['api', '--hostname', 'github.com', 'repos/team/project/pulls/42'],
 }
 assert sys.argv[1:] == expected[client] and Path.cwd() == Path('/')
 print((home / (client + '.json')).read_text())
+"""
+
+# Exercise the real credential protocol without allowing network transports.
+PRIVATE_GIT = r"""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+home = Path.home()
+git = str(home / 'bin' / 'real' / 'git')
+args = sys.argv[1:]
+if 'fetch' in args:
+    index = args.index('--') + 1
+    remote = args[index]
+    with (home / 'attempts').open('a') as log:
+        if remote.startswith('https://'):
+            if 'credential.helper=' not in args:
+                print('default', file=log)
+                sys.exit(1)
+            print('account', file=log)
+            assert 'http.followRedirects=false' in args
+            command = [git, *args[:args.index('fetch')], 'credential', 'fill']
+            for url in ['https://unrelated.example/project', remote]:
+                result = subprocess.run(command, input='url=' + url + '\n\n',
+                                        text=True, capture_output=True)
+                assert (result.returncode == 0) == (url == remote)
+                assert ('password=fixture-only' in result.stdout) == (url == remote)
+            if os.environ['ACCESS_TEST'] != 'account':
+                sys.exit(1)
+        else:
+            assert remote.startswith('ssh://git@')
+            socket = home / '.bitwarden-ssh-agent.sock'
+            if os.getenv('SSH_AUTH_SOCK') != str(socket):
+                print('ssh', file=log)
+                if os.environ['ACCESS_TEST'] == 'host-key':
+                    print('Host key verification failed. fixture-only', file=sys.stderr)
+                    sys.exit(1)
+                error = ('Too many authentication failures' if os.environ['ACCESS_TEST'] == 'bitwarden'
+                         else 'Permission denied (publickey).')
+                print(error, 'fixture-only', file=sys.stderr)
+                sys.exit(1)
+            print('bitwarden', file=log)
+            args[index] = (home / 'source repo').as_uri()
+os.execv(git, [git, *args])
 """
 
 
@@ -67,7 +122,7 @@ def exercise(editor, home):
         if not success:
             return
         folder = Path(output)
-        assert folder.parent == home / "data" / "reviews", output
+        assert folder.parent == Path(env["ZED_REVIEW_DATA"]) / "reviews", output
         info = json.loads((folder / "review.json").read_text())
         checkout = folder / "checkout"
         assert run("git", "-C", checkout, "rev-parse", "HEAD") == info["head"]
@@ -199,8 +254,44 @@ def exercise(editor, home):
     with server(editor, archived, env) as (_, _, commands):
         assert publishing.isdisjoint(commands)
 
+    run("git", "update-ref", "refs/merge-requests/12/head", head)
+    (home / "glab.json").write_text(json.dumps(gitlab))
+    (tools / "real").mkdir()
+    (tools / "git").rename(tools / "real/git")
+    (tools / "git").write_text(PRIVATE_GIT)
+    (tools / "git").chmod(0o700)
+    env.update(GITLAB_TOKEN="unrelated", SSH_AUTH_SOCK=str(home / "stale-agent"))
+    attempts = home / "attempts"
+    for mode, address in [("account", GITLAB), ("account", GITHUB), ("bitwarden", GITLAB)]:
+        env.update(ACCESS_TEST=mode, ZED_REVIEW_DATA=str(home / (mode + "-data")))
+        attempts.write_text("")
+        with socket.socket(socket.AF_UNIX) as agent:
+            if mode == "bitwarden":
+                agent.bind(str(home / ".bitwarden-ssh-agent.sock"))
+            folder, _ = prepare(address)
+        expected = ["default", "account"]
+        if mode == "bitwarden":
+            expected += ["ssh", "bitwarden"]
+        assert attempts.read_text().splitlines() == expected
+        config = (folder / "checkout/.git/config").read_text()
+        assert "credential" not in config and "fixture-only" not in config
+
+    for mode, message in [("host-key", "clé du serveur SSH"), ("denied", "refusé la clé SSH")]:
+        if mode == "denied":
+            (home / ".bitwarden-ssh-agent.sock").unlink()
+        env.update(ACCESS_TEST=mode, ZED_REVIEW_DATA=str(home / (mode + "-data")))
+        attempts.write_text("")
+        result = subprocess.run(
+            [editor, "--review", "--prepare-only", GITLAB], env=env, cwd=source,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode != 0 and message in result.stderr, result.stderr
+        assert "fixture-only" not in result.stderr + result.stdout
+        assert attempts.read_text().splitlines() == ["default", "account", "ssh"]
+        assert not any((Path(env["ZED_REVIEW_DATA"]) / "reviews").iterdir())
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(sys.argv[1]).resolve(strict=True), Path(directory).resolve())
-    print("PASS: local Git, GitLab and GitHub, closed and reopened reviews, stale refs")
+    print("PASS: local Git, GitLab and GitHub, closed and reopened reviews, stale refs, private repositories and SSH agents")

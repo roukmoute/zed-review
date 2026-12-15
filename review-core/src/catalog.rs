@@ -223,6 +223,18 @@ impl Scope {
         let items = response.as_array().context("Liste des dépôts illisible.")?;
         let mut projects = Vec::new();
         for item in items {
+            let fork = match self.provider {
+                Provider::GitHub => item["fork"] == true,
+                // GitLab omits an inaccessible upstream. Only forks expose
+                // mr_default_target_self, even when its value is false.
+                Provider::GitLab => {
+                    item["forked_from_project"].is_object()
+                        || item["mr_default_target_self"].is_boolean()
+                }
+            };
+            if fork {
+                continue;
+            }
             let (_, url) = source::remote_address(self.link(item)?, "Adresse de dépôt invalide.")?;
             ensure!(
                 url.origin() == self.url.origin(),
@@ -265,9 +277,8 @@ pub(crate) fn projects(origin: &str, page: u32) -> Result<(Vec<String>, bool)> {
     );
     let endpoint = match scope.provider {
         Provider::GitHub => "user/repos?sort=pushed&direction=desc",
-        Provider::GitLab => {
-            "projects?membership=true&simple=true&order_by=last_activity_at&sort=desc"
-        }
+        // GitLab's simple representation omits the fork relationship.
+        Provider::GitLab => "projects?membership=true&order_by=last_activity_at&sort=desc",
     };
     scope.repositories(&scope.get(endpoint, page)?)
 }
@@ -391,6 +402,47 @@ mod tests {
         assert_eq!(item.comments, None);
         row["merged_at"] = json!("2026-01-01T10:00:00Z");
         assert_eq!(project.item(&row)?.state, State::Merged);
+        Ok(())
+    }
+
+    #[test]
+    fn gitlab_hides_forks_even_when_the_upstream_is_private() -> Result<()> {
+        let host = Scope::parse("https://gitlab.example")?;
+        let (projects, more) = host.repositories(&json!([
+            {"web_url":"https://gitlab.example/alice/app", "forked_from_project":{"id":12}},
+            {"web_url":"https://gitlab.example/bob/app", "mr_default_target_self":false},
+            {"web_url":"https://gitlab.example/cam/app", "mr_default_target_self":true},
+            {"web_url":"https://gitlab.example/team/app", "forked_from_project":null, "forks_count":3}
+        ]))?;
+        assert_eq!(projects, ["https://gitlab.example/team/app"]);
+        assert!(!more);
+        let project = Scope::parse("https://gitlab.example/team/app")?;
+        let review = project.item(&json!({
+            "web_url":"https://gitlab.example/team/app/-/merge_requests/1",
+            "iid":1, "state":"opened", "title":"From a fork",
+            "source_project_id":23, "target_project_id":12
+        }))?;
+        assert_eq!(review.project, "team/app");
+        Ok(())
+    }
+
+    #[test]
+    fn github_keeps_paging_through_forks_and_keeps_the_upstream() -> Result<()> {
+        let host = Scope::parse("https://github.com")?;
+        let fork = json!({"html_url":"https://github.com/alice/app", "fork":true});
+        let (projects, more) = host.repositories(&Value::Array(vec![fork.clone(); PAGE_SIZE]))?;
+        assert!(projects.is_empty());
+        assert!(more);
+        let (projects, more) = host.repositories(&json!([
+            fork,
+            {"html_url":"https://github.com/team/app", "fork":false, "forks_count":42}
+        ]))?;
+        assert_eq!(projects, ["https://github.com/team/app"]);
+        assert!(!more);
+        assert_eq!(
+            scope("https://github.com/alice/app/pull/42")?,
+            "https://github.com/alice/app"
+        );
         Ok(())
     }
 

@@ -92,13 +92,25 @@ pub(crate) fn snapshot(url: &Url) -> Result<Value> {
 fn command(glab: &Path, url: &Url) -> Command {
     let host = &url[Position::BeforeHost..Position::AfterPort];
     let mut cmd = crate::engine::api_command(glab);
+    configure_account(&mut cmd, url);
     cmd.arg("api")
-        .env("GITLAB_HOST", host)
-        .env("GLAB_SEND_TELEMETRY", "false")
-        .env("GLAB_NO_UPDATE_NOTIFIER", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    // glab 1.73 rejects a port in --hostname but accepts it in GITLAB_HOST.
+    if url.port().is_none() {
+        cmd.args(["--hostname", host]);
+    }
+    cmd
+}
+
+pub(super) fn configure_account(cmd: &mut Command, url: &Url) {
+    cmd.env(
+        "GITLAB_HOST",
+        &url[Position::BeforeHost..Position::AfterPort],
+    )
+    .env("GLAB_SEND_TELEMETRY", "false")
+    .env("GLAB_NO_UPDATE_NOTIFIER", "1");
     // A pasted self-hosted URL must not receive a global token meant
     // for another instance. Let glab look up the account for this host.
     for key in [
@@ -109,11 +121,6 @@ fn command(glab: &Path, url: &Url) -> Command {
     ] {
         cmd.env_remove(key);
     }
-    // glab 1.73 rejects a port in --hostname but accepts it in GITLAB_HOST.
-    if url.port().is_none() {
-        cmd.args(["--hostname", host]);
-    }
-    cmd
 }
 
 pub(super) fn get(glab: &Path, url: &Url, endpoint: &str, paginate: bool) -> Result<Vec<u8>> {

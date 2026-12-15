@@ -6,6 +6,7 @@ on:
   push:
     branches: [review]
     tags: ['review-v*']
+    paths-ignore: ['**/*.md']
   workflow_dispatch:
     inputs:
       packages:
@@ -48,13 +49,40 @@ jobs:
           python3 review/tests/github.py review-core/target/debug/review-cli
 
   notices:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/review-v')
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      draft: ${{ steps.plan.outputs.draft }}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
         with:
           persist-credentials: false
+      - name: Choose test images or a full release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+          PACKAGES: ${{ inputs.packages || 'all' }}
+          DRAFT: ${{ inputs.draft || false }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/review ]]; then
+            PACKAGES=macos
+            if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+              gh api -H 'Accept: application/vnd.github.raw+json' \
+                "repos/$GITHUB_REPOSITORY/contents/review-core/Cargo.toml?ref=$BEFORE" > "$RUNNER_TEMP/previous.toml"
+              version() {
+                python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["package"]["version"])' "$1"
+              }
+              if [[ "$(version review-core/Cargo.toml)" != "$(version "$RUNNER_TEMP/previous.toml")" ]]; then
+                PACKAGES=all
+                DRAFT=true
+              fi
+            fi
+          fi
+          echo "packages=$PACKAGES" >> "$GITHUB_OUTPUT"
+          echo "draft=$DRAFT" >> "$GITHUB_OUTPUT"
       - name: Generate third-party notices for all target platforms
         run: |
           tool=cargo-about-0.8.2-x86_64-unknown-linux-musl
@@ -72,12 +100,12 @@ jobs:
 
   desktop:
     needs: notices
-    if: inputs.packages != 'linux'
+    if: needs.notices.outputs.packages != 'linux'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, runner: macos-26, arch: aarch64, format: dmg, jobs: 2 }
+          - { os: macos, runner: macos-15, arch: aarch64, format: dmg, jobs: 2 }
           - { os: macos, runner: macos-26-intel, arch: x86_64, format: dmg, jobs: 3 }
           - { os: windows, runner: windows-2025, arch: x86_64, format: exe, jobs: 3 }
     runs-on: ${{ matrix.runner }}
@@ -96,16 +124,16 @@ jobs:
           name: dependency-notices
           path: assets
       - name: Build, ad-hoc sign and test on macOS
-        if: runner.os == 'macOS' && inputs.packages != 'windows'
+        if: runner.os == 'macOS' && needs.notices.outputs.packages != 'windows'
         run: |
           df -h .
           xcodebuild -version
           python3 review/build-native.py
       - name: Build, mount and verify the macOS disk image
-        if: runner.os == 'macOS' && inputs.packages != 'windows'
+        if: runner.os == 'macOS' && needs.notices.outputs.packages != 'windows'
         run: python3 review/macos/dmg.py --archive target/zed-review-macos-${{ matrix.arch }}.zip --output target
       - name: Build and test on Windows
-        if: runner.os == 'Windows' && inputs.packages != 'macos'
+        if: runner.os == 'Windows' && needs.notices.outputs.packages != 'macos'
         shell: pwsh
         run: |
           Get-PSDrive -PSProvider FileSystem
@@ -113,10 +141,10 @@ jobs:
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           python review/build-native.py
       - name: Build the Windows installer and test installation, updates and removal
-        if: runner.os == 'Windows' && inputs.packages != 'macos'
+        if: runner.os == 'Windows' && needs.notices.outputs.packages != 'macos'
         run: python review/windows/installer.py --archive target/zed-review-windows-x86_64.zip --output target --test
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: inputs.packages == 'all' || !inputs.packages || inputs.packages == matrix.os
+        if: needs.notices.outputs.packages == 'all' || needs.notices.outputs.packages == matrix.os
         with:
           name: zed-review-${{ matrix.os }}-${{ matrix.arch }}
           path: |
@@ -128,7 +156,7 @@ jobs:
 
   linux:
     needs: notices
-    if: inputs.packages == 'all' || inputs.packages == 'linux' || !inputs.packages
+    if: needs.notices.outputs.packages == 'all' || needs.notices.outputs.packages == 'linux'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -192,8 +220,8 @@ jobs:
           compression-level: 0
 
   release:
-    needs: [core, linux, desktop]
-    if: startsWith(github.ref, 'refs/tags/review-v') || (inputs.draft && inputs.packages == 'all' && github.ref == 'refs/heads/review')
+    needs: [core, notices, linux, desktop]
+    if: startsWith(github.ref, 'refs/tags/review-v') || (needs.notices.outputs.draft == 'true' && needs.notices.outputs.packages == 'all' && github.ref == 'refs/heads/review')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -216,7 +244,7 @@ jobs:
           for package in linux-x86_64.tar.gz macos-{aarch64,x86_64}.dmg windows-x86_64.exe; do
             sha256sum --check "zed-review-$package.sha256"
           done
-          if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
+          if [[ "$GITHUB_REF" = refs/heads/review ]]; then
             args=("v$version" --target "$GITHUB_SHA" --draft)
           else
             test "$GITHUB_REF_NAME" = "review-v$version"

@@ -347,18 +347,33 @@ impl Remote {
                 format!("{base}:refs/zed-review/base"),
             ],
         };
-        let fetch = |remote: &str| {
+        let fetch = |access: Access| {
             let run = |refs: &[String]| {
-                fetch_command(destination)
+                let mut command = git(destination);
+                let remote = match access {
+                    Access::Https => &https,
+                    Access::Account => {
+                        self.use_account(&mut command);
+                        &https
+                    }
+                    Access::Ssh(agent) => {
+                        if let Some(socket) = agent {
+                            command.env("SSH_AUTH_SOCK", socket);
+                        }
+                        &ssh
+                    }
+                };
+                fetch_command(command)
+                    .env("LC_ALL", "C")
                     .arg(remote)
                     .args(refs)
                     .output()
-                    .map(|output| output.status.success())
+                    .map(Fetch::from_output)
             };
             // GitLab eventually removes refs/merge-requests/:iid/head after
             // closure. The pinned commits can still be available in the repo.
             let fetched = run(&refs)?;
-            if fetched || !archived {
+            if !archived || fetched != Fetch::MissingRef {
                 return Ok(fetched);
             }
             run(&[
@@ -366,12 +381,131 @@ impl Remote {
                 format!("{base}:refs/zed-review/base"),
             ])
         };
-        ensure!(
-            fetch(&https)? || fetch(&ssh)?,
-            "Lecture du dépôt impossible. Vérifie ton accès Git HTTPS ou SSH au projet."
-        );
-        Ok(())
+        let attempts = [Access::Https, Access::Account, Access::Ssh(None)];
+        for access in attempts {
+            let result = fetch(access)?;
+            // Desktop launchers can inherit a different agent than the terminal.
+            #[cfg(unix)]
+            let result = if matches!(access, Access::Ssh(None))
+                && result == Fetch::KeyRejected
+                && let Some(socket) = bitwarden_socket()
+            {
+                fetch(Access::Ssh(Some(&socket)))?
+            } else {
+                result
+            };
+            match result {
+                Fetch::Ready => return Ok(()),
+                Fetch::MissingRef => anyhow::bail!(
+                    "Révision de la revue introuvable sur le serveur. Actualise la liste des revues."
+                ),
+                Fetch::HostKey => anyhow::bail!(
+                    "Git ne reconnaît pas la clé du serveur SSH. Vérifie l’identité du serveur avant de réessayer."
+                ),
+                Fetch::KeyRejected if matches!(access, Access::Ssh(_)) => anyhow::bail!(
+                    "Git n’a pas pu lire le dépôt en HTTPS et le serveur a refusé la clé SSH. Vérifie le droit de lecture du code et la clé proposée par ton agent SSH."
+                ),
+                Fetch::Failed | Fetch::KeyRejected => {}
+            }
+        }
+        anyhow::bail!(
+            "La revue est visible sur {}, mais Git n’a pas pu récupérer le code de {}. Vérifie l’accès en lecture au dépôt et la connexion au serveur.",
+            self.provider.name(),
+            self.project
+        )
     }
+
+    fn use_account(&self, command: &mut Command) {
+        let helper = match self.provider {
+            Provider::GitLab => {
+                gitlab::configure_account(command, &self.url);
+                "glab"
+            }
+            Provider::GitHub => {
+                command
+                    .env("GH_HOST", "github.com")
+                    .env("GH_PROMPT_DISABLED", "1");
+                "gh"
+            }
+        };
+        // Keep the CLI credential inside Git's helper protocol. Reset other
+        // helpers so they cannot store it, and limit this retry to one origin.
+        let origin = &self.url[..Position::BeforePath];
+        command.args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            &format!("credential.{origin}.helper=!{helper} auth git-credential"),
+            "-c",
+            "http.followRedirects=false",
+        ]);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Access<'a> {
+    Https,
+    Account,
+    Ssh(Option<&'a Path>),
+}
+
+#[derive(PartialEq, Eq)]
+enum Fetch {
+    Ready,
+    MissingRef,
+    KeyRejected,
+    HostKey,
+    Failed,
+}
+
+impl Fetch {
+    fn from_output(output: std::process::Output) -> Self {
+        if output.status.success() {
+            return Self::Ready;
+        }
+        // Git errors may contain a rewritten URL or a credential.
+        let error = String::from_utf8_lossy(&output.stderr);
+        if error.contains("couldn't find remote ref") || error.contains("not our ref") {
+            Self::MissingRef
+        } else if error.contains("Host key verification failed") {
+            Self::HostKey
+        } else if error.contains("Permission denied (publickey")
+            || error.contains("agent refused operation")
+            || error.contains("Too many authentication failures")
+        {
+            Self::KeyRejected
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bitwarden_socket() -> Option<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let home = dirs::home_dir()?;
+    let owner = home.metadata().ok()?.uid();
+    let current = std::env::var_os("SSH_AUTH_SOCK").and_then(|path| fs::metadata(path).ok());
+    [
+        ".bitwarden-ssh-agent.sock",
+        #[cfg(target_os = "linux")]
+        ".var/app/com.bitwarden.desktop/data/.bitwarden-ssh-agent.sock",
+        #[cfg(target_os = "linux")]
+        "snap/bitwarden/current/.bitwarden-ssh-agent.sock",
+        #[cfg(target_os = "macos")]
+        "Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock",
+    ]
+    .into_iter()
+    .map(|name| home.join(name))
+    .find(|path| {
+        path.symlink_metadata().is_ok_and(|info| {
+            info.file_type().is_socket()
+                && info.uid() == owner
+                && current
+                    .as_ref()
+                    .is_none_or(|active| (info.dev(), info.ino()) != (active.dev(), active.ino()))
+        })
+    })
 }
 
 enum Origin<'a> {
@@ -380,8 +514,7 @@ enum Origin<'a> {
 }
 
 // Do not keep a remote or a FETCH_HEAD containing a rewritten URL or credentials.
-fn fetch_command(destination: &Path) -> Command {
-    let mut command = git(destination);
+fn fetch_command(mut command: Command) -> Command {
     command.args([
         "fetch",
         "--quiet",
@@ -414,7 +547,7 @@ fn checkout(destination: &Path, base: &str, head: &str, source: Origin<'_>) -> R
     match source {
         Origin::Remote(remote, archived) => remote.fetch(destination, base, head, archived)?,
         Origin::Local(repository) => ensure!(
-            fetch_command(destination)
+            fetch_command(git(destination))
                 .env("GIT_ALLOW_PROTOCOL", "file")
                 .args([
                     repository,
