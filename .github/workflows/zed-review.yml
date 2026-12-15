@@ -77,9 +77,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, runner: macos-26, arch: aarch64, jobs: 2 }
-          - { os: macos, runner: macos-26-intel, arch: x86_64, jobs: 3 }
-          - { os: windows, runner: windows-2025, arch: x86_64, jobs: 3 }
+          - { os: macos, runner: macos-26, arch: aarch64, format: dmg, jobs: 2 }
+          - { os: macos, runner: macos-26-intel, arch: x86_64, format: dmg, jobs: 3 }
+          - { os: windows, runner: windows-2025, arch: x86_64, format: exe, jobs: 3 }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 245
     env:
@@ -101,6 +101,9 @@ jobs:
           df -h .
           xcodebuild -version
           python3 review/build-native.py
+      - name: Build, mount and verify the macOS disk image
+        if: runner.os == 'macOS' && inputs.packages != 'windows'
+        run: python3 review/macos/dmg.py --archive target/zed-review-macos-${{ matrix.arch }}.zip --output target
       - name: Build and test on Windows
         if: runner.os == 'Windows' && inputs.packages != 'macos'
         shell: pwsh
@@ -109,11 +112,16 @@ jobs:
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           python review/build-native.py
+      - name: Build the Windows installer and test installation, updates and removal
+        if: runner.os == 'Windows' && inputs.packages != 'macos'
+        run: python review/windows/installer.py --archive target/zed-review-windows-x86_64.zip --output target --test
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: inputs.packages == 'all' || !inputs.packages || inputs.packages == matrix.os
         with:
           name: zed-review-${{ matrix.os }}-${{ matrix.arch }}
-          path: target/zed-review-${{ matrix.os }}-${{ matrix.arch }}.zip*
+          path: |
+            target/zed-review-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.format }}
+            target/zed-review-${{ matrix.os }}-${{ matrix.arch }}.${{ matrix.format }}.sha256
           compression-level: 0
           if-no-files-found: error
           overwrite: true
@@ -205,7 +213,7 @@ jobs:
         run: |
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("review-core/Cargo.toml","rb"))["package"]["version"])')
           cd dist
-          for package in linux-x86_64.tar.gz macos-{aarch64,x86_64}.zip windows-x86_64.zip; do
+          for package in linux-x86_64.tar.gz macos-{aarch64,x86_64}.dmg windows-x86_64.exe; do
             sha256sum --check "zed-review-$package.sha256"
           done
           if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
@@ -214,5 +222,18 @@ jobs:
             test "$GITHUB_REF_NAME" = "review-v$version"
             args=("$GITHUB_REF_NAME" --verify-tag)
           fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/${args[0]}"
+          cat > notes.md <<EOF
+          ### Download and install
+
+          | System | Download | Installation |
+          | --- | --- | --- |
+          | Windows x64 | [Installer (.exe)]($url/zed-review-windows-x86_64.exe) | Run the installer and open Zed Review from Start. |
+          | macOS Apple Silicon | [Disk image (.dmg)]($url/zed-review-macos-aarch64.dmg) | Drag Zed Review.app into Applications. |
+          | macOS Intel | [Disk image (.dmg)]($url/zed-review-macos-x86_64.dmg) | Drag Zed Review.app into Applications. |
+          | Linux x86_64 | [Archive (.tar.gz)]($url/zed-review-linux-x86_64.tar.gz) | Extract and run ./zed-review/install. |
+
+          The Windows installer is unsigned. The Mac app is signed ad hoc and has no Apple notarization. See the [installation guide]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/.github/README.md#get-started) for checksums, prerequisites and the demo.
+          EOF
           gh release create "${args[@]}" --repo "$GITHUB_REPOSITORY" --title "Zed Review $version" \
-            --notes 'Linux x86_64, Windows x64, macOS Apple Silicon and Intel. See the project README for installation and signature information.' zed-review-*
+            --notes-file notes.md zed-review-*

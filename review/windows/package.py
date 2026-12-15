@@ -65,10 +65,7 @@ def write_archive(archive, binaries):
         bundle.writestr("zed-review/app/SOURCE", "https://github.com/roukmoute/zed-review\n")
 
 
-def verify_archive(archive, stage):
-    with ZipFile(archive) as bundle:
-        bundle.extractall(stage)
-    directory = stage / "zed-review"
+def verify_launcher(directory, stage):
     data = stage / "data"
     profile = stage / "profile"
     env = dict(os.environ, ZED_REVIEW_DATA=str(data), ZED_REVIEW_PROFILE=str(profile),
@@ -106,6 +103,7 @@ def verify_archive(archive, stage):
     if settings.read_text() != '{"auto_update":false}\n':
         raise RuntimeError("Launcher overwrote the custom editor profile")
     print(f"{version}: editor discovery, demo, list, export and profile checks passed")
+    return version, settings, prepared
 
 
 def package(bin_dir, output):
@@ -117,7 +115,9 @@ def package(bin_dir, output):
         stage = Path(location)
         archive = stage / NAME
         write_archive(archive, bin_dir.resolve())
-        verify_archive(archive, stage)
+        with ZipFile(archive) as bundle:
+            bundle.extractall(stage)
+        verify_launcher(stage / "zed-review", stage)
         checksum = stage / f"{NAME}.sha256"
         digest = hashlib.sha256()
         with archive.open("rb") as stream:

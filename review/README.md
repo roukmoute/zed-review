@@ -15,8 +15,8 @@ Use the [installation guide](../.github/README.md#get-started) for the download 
 - Back up the entire `data` directory, including each checkout and its `zed.json`. Anyone with access to the directory can read the code and drafts.
 - Install language support in the review profile. If you manually configure a language server list, include `zed-review` alongside the server for the language.
 - For an isolated installation, set absolute paths in `ZED_REVIEW_DATA` and `ZED_REVIEW_PROFILE`. Use a separate profile for each library and quit Zed Review before switching profiles.
-- To update, quit Zed Review. Replace the app in Applications on macOS, extract into a fresh folder on Windows, or run the new installer on Linux. All three keep the existing profile and reviews.
-- To uninstall, delete the macOS app or the extracted Windows folder. On Linux, delete `zed-review.app` from the default location above, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
+- To update, quit Zed Review. Replace the app in Applications on macOS or run the new installer on Windows or Linux. All three keep the existing profile and reviews. If you previously used the portable Windows ZIP, you can run the installer and remove the old extracted folder once you have checked your library.
+- To uninstall, delete the macOS app or remove **Zed Review** from **Settings → Apps** on Windows. On Linux, delete `zed-review.app` from the default location above, `~/.local/bin/zed-review` and the desktop entry `io.github.roukmoute.ZedReview.desktop` in your local applications directory. Remove the profile or library separately if you no longer need them.
 
 ## Find a review
 
@@ -89,23 +89,25 @@ Check out the `review` branch, install Git, Python 3 and rustup, and run the com
 
 ### macOS on Apple Silicon or Intel
 
-Set up the [Zed macOS build dependencies](https://zed.dev/docs/development/macos) including Xcode with the macOS SDK and CMake. Use a native shell on the architecture you want to package. If you have the macOS source kit, it already includes the notices. Use its bundled build command or run just the Python command below inside its `source` directory.
+Set up the [Zed macOS build dependencies](https://zed.dev/docs/development/macos) including Xcode with the macOS SDK and CMake. Use a native shell on the architecture you want to package. The last command packages the tested app into a disk image with an Applications shortcut, mounts it read-only and verifies the app signature and architecture.
 
 ```sh
 ./script/generate-licenses
 python3 review/build-native.py
+python3 review/macos/dmg.py --archive target/zed-review-macos-$(uname -m | sed 's/^arm64$/aarch64/').zip --output target
 ```
 
 ### Windows x64
 
-Install the [Zed Windows build dependencies](https://zed.dev/docs/development/windows). Run the following in a Visual Studio Developer PowerShell session with the x64 C++ tools.
+Install the [Zed Windows build dependencies](https://zed.dev/docs/development/windows), Python 3.11 or later and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.3 or later. Run the following in a Visual Studio Developer PowerShell session with the x64 C++ tools.
 
 ```powershell
 ./script/generate-licenses.ps1
 python review/build-native.py
+python review/windows/installer.py
 ```
 
-The native packaging scripts extract the ZIP in a temporary directory, prepare a demo in a separate library and test the packaged launcher before writing the ZIP and checksum to `target`.
+The build first creates and tests a portable ZIP. The installer checks the ZIP and its SHA-256 file before writing the `.exe` and checksum to `target`. On a clean Windows test account, pass `--test` to `installer.py` to install, run the demo, reinstall and uninstall. The test checks that the profile and review files survive both operations.
 
 ### Linux x86_64
 
@@ -120,7 +122,7 @@ Install Clang, binutils, jq and the [Zed Linux dependencies](https://zed.dev/doc
 
 ### Releases
 
-The [Zed Review workflow](../.github/workflows/zed-review.yml) tests the review engine on pushes and pull requests. A manual run builds packages for the selected platform or all four targets. A run on `review` with all platforms and the draft option prepares a draft release once every package passes. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
+The [Zed Review workflow](../.github/workflows/zed-review.yml) tests the review engine on pushes and pull requests. A manual run builds packages for the selected platform or all four targets. The public downloads are two macOS disk images, a Windows installer and a Linux archive. The macOS and Windows ZIPs are intermediate build files. A run on `review` with all platforms and the draft option prepares a draft release once every package passes. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
 
 ## Development
 

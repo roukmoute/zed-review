@@ -15,20 +15,20 @@ Every review supports local drafts and Markdown export. Opening a remote review 
 
 ## Get started
 
-Download the archive for your computer and its matching `.sha256` file from [Releases](https://github.com/roukmoute/zed-review/releases). Install Git and check that `git --version` works. **Zed Review** includes its own editor. The demo needs no hosting account and sends no comments.
+Choose a download below for the [latest release](https://github.com/roukmoute/zed-review/releases/latest). Install Git and check that `git --version` works. **Zed Review** includes its own editor. The demo needs no hosting account and sends no comments.
 
-| System | Prebuilt archive name |
-| --- | --- |
-| macOS, Apple Silicon (M series) | `zed-review-macos-aarch64.zip` |
-| macOS, Intel | `zed-review-macos-x86_64.zip` |
-| Windows x64 | `zed-review-windows-x86_64.zip` |
-| Linux x86_64 | `zed-review-linux-x86_64.tar.gz` |
+| System | Download | Checksum |
+| --- | --- | --- |
+| Windows x64 | [Installer (.exe)](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-windows-x86_64.exe) | [SHA-256](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-windows-x86_64.exe.sha256) |
+| macOS, Apple Silicon (M series) | [Disk image (.dmg)](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-macos-aarch64.dmg) | [SHA-256](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-macos-aarch64.dmg.sha256) |
+| macOS, Intel | [Disk image (.dmg)](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-macos-x86_64.dmg) | [SHA-256](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-macos-x86_64.dmg.sha256) |
+| Linux x86_64 | [Archive (.tar.gz)](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-linux-x86_64.tar.gz) | [SHA-256](https://github.com/roukmoute/zed-review/releases/latest/download/zed-review-linux-x86_64.tar.gz.sha256) |
 
 ### macOS
 
-If the release has no prebuilt ZIP for your Mac, the [macOS source kit for 0.2.1](https://github.com/roukmoute/zed-review/releases/download/v0.2.1/zed-review-macos-source.zip) builds either version locally. Check the download with `shasum -a 256 -c zed-review-macos-source.zip.sha256`, extract the folder and read `README.txt`. Run `Build Zed Review.command` on your Mac with Xcode, Git, rustup, Python 3 and CMake installed. This downloads dependencies, compiles the editor and creates a ZIP for the current machine. See the [build guide](../review/README.md#macos-on-apple-silicon-or-intel).
+Open the disk image, drag **Zed Review.app** onto **Applications**, then eject the image. Launch Zed Review from Applications. The app has an ad hoc signature and has not been notarized by Apple. [Gatekeeper](https://support.apple.com/en-us/102445) may block the first launch.
 
-For a prebuilt ZIP, in the download directory run `shasum -a 256 -c zed-review-macos-aarch64.zip.sha256` for Apple Silicon, or substitute `x86_64` for Intel. Unzip the archive and move **Zed Review.app** into **Applications**. The app has an ad hoc signature and has not been notarized by Apple. [Gatekeeper](https://support.apple.com/en-us/102445) may block the first launch.
+To verify the download, save the matching checksum in the same folder and run `shasum -a 256 -c zed-review-macos-aarch64.dmg.sha256`. For Intel, replace `aarch64` with `x86_64`. To try the demo, run this command in Terminal.
 
 ```sh
 "/Applications/Zed Review.app/Contents/MacOS/zed-review" --demo
@@ -36,10 +36,12 @@ For a prebuilt ZIP, in the download directory run `shasum -a 256 -c zed-review-m
 
 ### Windows
 
-Install Git for Windows with `git` on your PATH. In PowerShell, compare the result of `Get-FileHash .\zed-review-windows-x86_64.zip -Algorithm SHA256` with the checksum in the matching file. Extract the entire archive and open **zed-review.exe** inside the **zed-review** folder. Keep the **app** subfolder next to the launcher. The launcher is unsigned, so [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation) may show a warning. To try the demo, open PowerShell in the extracted **zed-review** folder.
+Run **zed-review-windows-x86_64.exe**, then open **Zed Review** from the Start menu. The installer works for your Windows account without administrator privileges. It is unsigned, so [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation) may show a warning.
+
+To verify the download, compare the result of `Get-FileHash .\zed-review-windows-x86_64.exe -Algorithm SHA256` with the matching checksum. To try the demo from the default installation, run this command in PowerShell.
 
 ```powershell
-.\zed-review.exe --demo
+& "$env:LOCALAPPDATA\Programs\Zed Review\zed-review.exe" --demo
 ```
 
 ### Linux
