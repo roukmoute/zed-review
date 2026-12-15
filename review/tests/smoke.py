@@ -68,6 +68,8 @@ def set_pending(binary, folder, env, include):
         card = diagnostic["data"]
         assert card["inReview"] == (not include)
         assert card["available"] == include
+        gitlab = card["provider"] == "GitLab"
+        assert card["gitlabDraft"] == (gitlab and not include)
         keys = [card["runId"], card["draftId"]]
         send("textDocument/codeAction", {
             "textDocument": {"uri": (folder / "checkout/invoice.js").as_uri()},
@@ -97,6 +99,7 @@ def set_pending(binary, folder, env, include):
                 updated = message["params"]["diagnostics"][0]["data"]
                 assert updated["inReview"] == include
                 assert updated["available"] == (not include)
+                assert updated["gitlabDraft"] == (gitlab and include)
                 assert updated["editable"] and not updated["published"]
                 break
             if message.get("method") == "window/showMessage":
@@ -112,7 +115,7 @@ def exercise(binary, home):
     (tools / "git").symlink_to(shutil.which("git"))
     (tools / "python3").symlink_to(sys.executable)
     client = tools / "glab"
-    client.write_text('''#!/usr/bin/env python3
+    client.write_text(r'''#!/usr/bin/env python3
 from pathlib import Path
 import json
 import sys
@@ -121,16 +124,49 @@ home = Path.home()
 args = sys.argv[1:]
 assert args[:3] == ["api", "--hostname", "gitlab.example"]
 endpoint = "projects/team%2Fproject/merge_requests/12"
-if args[-1] == endpoint:
+method = args[args.index("--method") + 1] if "--method" in args else "GET"
+path = args[-1]
+store = home / "drafts"
+drafts = json.loads(store.read_text())
+if method != "GET":
+    payload = json.load(sys.stdin)
+    with (home / "writes").open("a") as out:
+        print(json.dumps([method, path.removeprefix(endpoint), payload]), file=out)
+
+if method == "GET" and path == "user":
+    print(json.dumps({"id": 9}))
+elif method == "GET" and path == endpoint:
     print((home / "metadata").read_text())
-elif args[-1] == endpoint + "/diffs?per_page=100":
+elif method == "GET" and path == endpoint + "/diffs?per_page=100":
     print(json.dumps([{"old_path": "invoice.js", "new_path": "invoice.js",
-                       "diff": "@@ -3,1 +3,5 @@\\n }\\n+\\n+checkout\\n+amount\\n+return"}]))
-else:
-    assert args[-1] == endpoint + "/discussions" and "POST" in args
-    with (home / "sent").open("a") as out:
-        print(json.dumps(json.load(sys.stdin)), file=out)
+                       "diff": "@@ -3,1 +3,5 @@\n }\n+\n+checkout\n+amount\n+return"}]))
+elif method == "GET" and path == endpoint + "/draft_notes?per_page=100":
+    assert "--paginate" in args
+    print(json.dumps(list(drafts.values())))
+elif method == "GET" and path == endpoint + "/draft_notes/41":
+    print(json.dumps(drafts["41"]))
+elif method == "POST" and path == endpoint + "/discussions":
     print(json.dumps({"id": "abc123", "notes": [{"id": 42}]}))
+else:
+    assert "--include" in args
+    if method == "POST":
+        assert path == endpoint + "/draft_notes" and "41" not in drafts
+        drafts["41"] = dict(id=41, author_id=9, merge_request_id=123, discussion_id=None,
+                            resolve_discussion=False, **payload)
+        status = "201 Created"
+    else:
+        assert path == endpoint + "/draft_notes/41"
+        if method == "PUT":
+            drafts["41"].update(payload)
+            status = "200 OK"
+        else:
+            assert method == "DELETE"
+            del drafts["41"]
+            status = "204 No Content"
+    store.write_text(json.dumps(drafts))
+    print("HTTP/2.0 " + status + "\r\n\r\n", end="")
+    if method != "DELETE":
+        print(json.dumps(drafts["41"]))
 ''')
     client.chmod(0o700)
     env = dict(HOME=str(home), PATH=str(tools), GIT_CONFIG_NOSYSTEM="1",
@@ -168,12 +204,20 @@ else:
                   base=session["base"], head=session["head"],
                   comments=[dict(title="Remise", body="Vérifie le montant.", path="invoice.js",
                                  start=5, end=6), dict(body="Merci !"), dict(body="Oui.", discussion="a" * 40)])
-    (home / "metadata").write_text(json.dumps(dict(iid=12, web_url=url, state="opened",
+    (home / "metadata").write_text(json.dumps(dict(id=123, iid=12, web_url=url, state="opened",
         diff_refs=dict(base_sha=session["base"], head_sha=session["head"], start_sha=session["base"]))))
+    unrelated = dict(id=40, author_id=9, merge_request_id=123, note="Brouillon créé sur GitLab.")
+    store = home / "drafts"
+    store.write_text(json.dumps({"40": unrelated}))
+    log = home / "writes"
+
+    def writes():
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
     payload = home / "input.json"
     payload.write_text(json.dumps(packet))
     imported = Path(run("--prepare-only", "--import", payload))
-    assert imported != folder and not (home / "sent").exists()
+    assert imported != folder
     assert run("--prepare-only", "--import", payload) == str(imported)
     assert run("--export", imported.name).count("Vérifie le montant.") == 1
     original = (imported / "zed.json").read_bytes()
@@ -181,16 +225,52 @@ else:
     payload.write_text(json.dumps(packet))
     run("--prepare-only", "--import", payload, success=False)
     assert original == (imported / "zed.json").read_bytes()
+    assert not log.exists()
     set_pending(binary, imported, env, True)
+    created, = writes()
+    assert created[:2] == ["POST", "/draft_notes"]
+    position = created[2]["position"]
+    assert created[2] == {"note": "Vérifie le montant.", "position": position}
+    assert position["old_path"] == position["new_path"] == "invoice.js"
+    assert position["base_sha"] == position["start_sha"] == session["base"]
+    assert position["head_sha"] == session["head"]
+    assert position["line_range"]["start"]["new_line"] == 5
+    assert position["line_range"]["end"]["new_line"] == position["new_line"] == 6
     packet["comments"][-1] = dict(body="Autre commentaire.")
     payload.write_text(json.dumps(packet))
     assert run("--prepare-only", "--import", payload) == str(imported)
+
+    corrected = "Vérifie aussi le montant négatif."
+    with server(binary, imported, env) as (send, read, _):
+        card = read()["params"]["diagnostics"][0]["data"]
+        assert card["gitlabDraft"] and card["inReview"] and not card["published"]
+        editor = imported / (card["draftId"] + ".md")
+        editor.write_text(corrected + "\n")
+        document = {"uri": editor.as_uri()}
+        send("textDocument/didOpen", {"textDocument": dict(document, text=editor.read_text())})
+        send("textDocument/didSave", {"textDocument": document})
+        # Until GitLab confirms the edit only the local text is current.
+        while True:
+            message = read()
+            if message.get("method") == "window/showMessage":
+                assert message["params"]["type"] != 1, message
+            if message.get("method") == "textDocument/publishDiagnostics":
+                edited = message["params"]["diagnostics"][0]
+                assert edited["data"]["inReview"] and not edited["data"]["published"]
+                if edited["data"]["gitlabDraft"] and corrected in edited["message"]["value"]:
+                    break
+    updated = ["PUT", "/draft_notes/41", {"note": corrected, "position": position}]
+    assert writes() == [created, updated]
+    assert json.loads(store.read_text())["41"]["note"] == corrected
     set_pending(binary, imported, env, False)
+    private = [created, updated, ["DELETE", "/draft_notes/41", {}]]
+    assert writes() == private
+    assert json.loads(store.read_text()) == {"40": unrelated}
+    assert corrected in run("--export", imported.name)
     with server(binary, imported, env) as (send, read, commands):
         assert "zed-review.submit" in commands
         data = read()["params"]["diagnostics"][0]["data"]
-        assert data["available"] and not data["published"]
-        assert not (home / "sent").exists()
+        assert data["available"] and not data["published"] and not data["gitlabDraft"]
         send("workspace/executeCommand", {"command": "zed-review.publish",
              "arguments": [data["runId"], data["draftId"], False]}, 3)
         seen = False
@@ -203,10 +283,12 @@ else:
                 assert message["params"]["type"] == 3, message
                 break
         assert seen
-    writes = (home / "sent").read_text().splitlines()
-    assert len(writes) == 1 and json.loads(writes[0])["body"] == "Vérifie le montant."
+    *previous, public = writes()
+    assert previous == private
+    assert public[:2] == ["POST", "/discussions"] and public[2]["body"] == corrected
+    assert json.loads(store.read_text()) == {"40": unrelated}
     assert "Publié" in run("--export", imported.name)
-    print("PASS: independent local review, import, Markdown export, pending review and explicit publication")
+    print("PASS: local review, import, Markdown edits, private GitLab drafts and explicit publication")
 
 
 if __name__ == "__main__":

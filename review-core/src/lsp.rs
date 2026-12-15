@@ -1,5 +1,5 @@
 use super::{
-    Draft, Review, STORE,
+    Draft, Provider, Review, STORE,
     batch::{Batch, Version},
     editor, editor_body, submission,
 };
@@ -109,6 +109,7 @@ impl Review {
                 "data":{"runId": self.link.run_id, "draftId": draft.id, "provider": self.provider,
                     "available": self.available(draft) && !self.in_review(draft),
                     "inReview": self.in_review(draft),
+                    "gitlabDraft": self.gitlab_draft(draft),
                     "editable": self.editable(draft), "published": draft.published.is_some(),
                     "modified": self.provider.is_some() && draft.modified()}
             }));
@@ -167,9 +168,23 @@ impl Review {
                 {
                     if self.available(draft) {
                         if self.in_review(draft) {
-                            action(TOGGLE_PENDING, "Retirer de la revue");
+                            action(
+                                TOGGLE_PENDING,
+                                if self.needs_sync(draft, false) {
+                                    "Retirer le brouillon de GitLab et le garder en local"
+                                } else {
+                                    "Retirer de la revue"
+                                },
+                            );
                         } else {
-                            action(TOGGLE_PENDING, "Ajouter à la revue");
+                            action(
+                                TOGGLE_PENDING,
+                                if provider == Provider::GitLab {
+                                    "Ajouter à la revue · Brouillon privé GitLab"
+                                } else {
+                                    "Ajouter à la revue"
+                                },
+                            );
                             action(PUBLISH, &provider.publication_label(false));
                         }
                     } else if draft.modified() {
@@ -213,6 +228,7 @@ struct Server<'a> {
     choosing: Option<Version>,
     choices: Sender<Result<Option<submission::Selection>>>,
     publishing: Option<Receiver<Result<String>>>,
+    saving_dialog: Option<Sender<Result<(), String>>>,
     dialog: Option<Dialog>,
     line_counts: BTreeMap<String, u64>,
     events: Sender<editor::Event>,
@@ -405,7 +421,11 @@ impl Server<'_> {
                     "La sélection de ce brouillon a changé."
                 );
                 self.check_buffers(review, draft)?;
-                Review::save_dialog(self.folder, draft, &draft.body, !review.in_review(draft))?;
+                let include = !review.in_review(draft);
+                if review.needs_sync(draft, include) {
+                    return self.sync_private(draft.clone(), include);
+                }
+                Review::save_dialog(self.folder, draft, &draft.body, include)?;
                 return self.reload();
             }
             Some(PUBLISH) => {
@@ -415,7 +435,7 @@ impl Server<'_> {
                     review.available(draft) && !review.in_review(draft),
                     "Ce commentaire ne peut plus être publié."
                 );
-                return self.publish_one(draft.clone());
+                return self.publish_one(draft.clone(), false);
             }
             Some(UPDATE) => {
                 ensure!(
@@ -424,7 +444,7 @@ impl Server<'_> {
                         && draft.modified(),
                     "Aucune correction à envoyer pour ce commentaire."
                 );
-                return self.publish_one(draft.clone());
+                return self.publish_one(draft.clone(), false);
             }
             _ => anyhow::bail!("Commande inconnue."),
         };
@@ -490,7 +510,15 @@ impl Server<'_> {
         self.publish(move |folder| batch.publish(folder))
     }
 
-    fn publish_one(&mut self, draft: Draft) -> Result<()> {
+    fn sync_private(&mut self, draft: Draft, include: bool) -> Result<()> {
+        self.publish(move |folder| {
+            Review::sync_private(folder, &draft, include)
+                .context("Texte conservé en local. Vérifie le brouillon privé sur GitLab")?;
+            Ok(String::new())
+        })
+    }
+
+    fn publish_one(&mut self, draft: Draft, from_editor: bool) -> Result<()> {
         let review = self.review.as_ref().context("Revue indisponible.")?;
         ensure!(
             review.editable(&draft) && (review.available(&draft) || draft.modified()),
@@ -504,7 +532,7 @@ impl Server<'_> {
         self.check_buffers(review, &draft)?;
         let base = review.base.clone();
         let head = review.head.clone();
-        self.publish(move |folder| Review::publish(folder, &draft, &base, &head))
+        self.publish(move |folder| Review::publish(folder, &draft, &base, &head, from_editor))
     }
 
     fn publish(
@@ -523,10 +551,17 @@ impl Server<'_> {
     }
 
     fn finished(&mut self, outcome: Result<String>) -> Result<()> {
+        if let Some(reply) = self.saving_dialog.take() {
+            let reloaded = self.reload();
+            let result = outcome.map(|_| ()).and(reloaded);
+            reply.send(result.map_err(|error| format!("{error:#}")))?;
+            return Ok(());
+        }
         if outcome.is_ok() || self.changed() {
             self.reload()?;
         }
         match outcome {
+            Ok(message) if message.is_empty() => Ok(()),
             Ok(message) => self.message(3, message),
             Err(error) => self.message(1, format!("Zed Review · {error:#}")),
         }
@@ -558,7 +593,8 @@ impl Server<'_> {
         Ok(())
     }
 
-    fn save_dialog(&mut self, body: String, action: editor::Action) -> Result<()> {
+    fn save_dialog(&mut self, body: String, action: editor::Action) -> Result<bool> {
+        ensure!(self.publishing.is_none(), "Un envoi est déjà en cours.");
         let review = self.review.as_ref().context("Revue indisponible.")?;
         let dialog = self.dialog.as_ref().context("Éditeur fermé.")?;
         let draft = &dialog.draft;
@@ -572,20 +608,29 @@ impl Server<'_> {
         let mut saved = draft.clone();
         saved.body = body;
         saved.card.take();
-        self.reload()?;
-        ensure!(self.review.is_some(), "Revue indisponible.");
+        // A retry after a network failure must edit this same local draft.
         self.dialog = Some(Dialog {
-            draft: saved,
+            draft: saved.clone(),
             creating: false,
         });
-        Ok(())
+        self.reload()?;
+        let latest = self.review.as_ref().context("Revue indisponible.")?;
+        if action != editor::Action::Publish && latest.needs_sync(&saved, included) {
+            self.sync_private(saved, included)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn editor_event(&mut self, event: editor::Event) -> Result<()> {
         match event {
             editor::Event::Save(body, action, reply) => {
                 // A failed save keeps the user's text in the editor for recovery.
-                reply.send(self.save_dialog(body, action).map_err(|e| format!("{e:#}")))?;
+                match self.save_dialog(body, action) {
+                    Ok(true) => self.saving_dialog = Some(reply),
+                    Ok(false) => reply.send(Ok(()))?,
+                    Err(error) => reply.send(Err(format!("{error:#}")))?,
+                }
             }
             editor::Event::Closed(result) => {
                 let saved = self.dialog.take().context("Éditeur fermé.")?.draft;
@@ -598,7 +643,7 @@ impl Server<'_> {
                             current.published == saved.published,
                             "Ce commentaire a déjà été envoyé."
                         );
-                        self.publish_one(current.clone())?;
+                        self.publish_one(current.clone(), true)?;
                     }
                     Some(editor::Action::Draft | editor::Action::Add) | None => {}
                 }
@@ -617,8 +662,16 @@ impl Server<'_> {
             .iter()
             .find(|d| file == uri(&d.editor))
             .context("Ce brouillon ne fait plus partie de la revue.")?;
+        let sync = review.in_review(draft) && review.needs_sync(draft, false);
         review.save_editor(draft, buffer)?;
-        self.reload()
+        let mut saved = draft.clone();
+        saved.body = editor_body(buffer);
+        saved.card.take();
+        self.reload()?;
+        if sync {
+            self.sync_private(saved, true)?;
+        }
+        Ok(())
     }
 
     fn handle(&mut self, msg: Message) -> Result<bool> {
@@ -731,6 +784,7 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
         choices,
         choosing: None,
         publishing: None,
+        saving_dialog: None,
         events,
         dialog: None,
         line_counts: BTreeMap::new(),

@@ -41,10 +41,7 @@ def prepare(archive, stage):
     return contents
 
 
-def verify(volume, version, architecture):
-    if os.readlink(volume / "Applications") != "/Applications":
-        raise SystemExit("Incorrect Applications shortcut in the disk image.")
-    app = volume / f"{NAME}.app"
+def verify_app(app, version, architecture):
     contents = app / "Contents"
     info = plistlib.loads((contents / "Info.plist").read_bytes())
     expected = {
@@ -66,6 +63,12 @@ def verify(volume, version, architecture):
         if actual != architecture:
             raise SystemExit(f"Expected {architecture} for {name}, found {actual}.")
     run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
+
+
+def verify(volume, version, architecture):
+    if os.readlink(volume / "Applications") != "/Applications":
+        raise SystemExit("Incorrect Applications shortcut in the disk image.")
+    verify_app(volume / f"{NAME}.app", version, architecture)
 
 
 def package(archive, output):

@@ -36,11 +36,15 @@ On Linux and macOS, if the SSH server rejects the key, Zed Review checks for a d
 
 ## Prepare a review on GitHub or GitLab
 
-From version 0.3.0, **Démarrer une revue** and **Ajouter à la revue** save a local selection alongside the drafts for the current snapshot. Saving, editing or reopening these drafts makes no request to publish or create a remote pending review. A new revision has a separate selection. Local Git snapshots still support drafts and Markdown export.
+In a GitLab merge request, **Démarrer une revue** and **Ajouter à la revue** save a [private draft note](https://docs.gitlab.com/api/draft_notes/) to the MR starting in 0.5.0. Only the signed-in author can see its text until publication. GitLab may show that a review has started. Use the same account in `glab` and your browser.
 
-- Use the square plus on a draft card to include it without editing. A blue **Brouillon · Dans la revue** card has a square minus that removes it from the selection while retaining the text. To send a comment by itself, remove it from the selection first.
-- Click **Terminer la revue…** in the editor to save and review the selection, or open **Envoyer la revue…** from the toolbar. Check the comments you want to send. Cancelling leaves the previously saved selection intact.
-- A successful send ends the review. Unchecked drafts remain local for later. If sending stops partway through, confirmed publications are excluded from retries. Check the remote conversation before retrying an uncertain send.
+- **Amber — Brouillon local.** Uncheck the review option and save to keep a comment on this device. Imported drafts and selections from earlier versions stay local until you explicitly include or save them with the checkbox selected. Local Git and GitHub reviews keep drafts on this device.
+- **Blue — Brouillon GitLab.** Leave the checkbox selected and save, or use the square plus on an existing card. Saving edits updates the same private note. The square minus, or unchecking and saving, removes that private note from GitLab while retaining the text locally. Local changes that have yet to sync appear in amber.
+- **Green — Publié.** **Publier sur GitLab** sends a single comment immediately. To send several, click **Terminer la revue…** or **Envoyer la revue…**, check the comments you want and choose a decision. Only the final send button publishes this selection. Unchecked private drafts remain in the MR. Published cards remain editable.
+
+Cancelling the chooser keeps the drafts. If GitLab refuses a save, check the error and your permissions. If a response was lost, verify the draft on GitLab before retrying. Zed Review checks the account, MR revision and draft before sending. It never submits all the account’s pending notes at once.
+
+**Rouvrir** in recent reviews uses the local snapshot. To refresh private drafts linked to this snapshot, open the MR again from the GitLab tab or paste its URL. Drafts created independently on the website stay separate. A new revision has a separate selection.
 
 ## Send a GitHub review
 
@@ -131,7 +135,7 @@ Install Clang, binutils, jq and the [Zed Linux dependencies](https://zed.dev/doc
 
 The [Zed Review workflow](../.github/workflows/zed-review.yml) tests the review engine on pushes and pull requests. A code push to `review` builds both macOS disk images. For a test build, open the matching [Actions run](https://github.com/roukmoute/zed-review/actions/workflows/zed-review.yml), download the artifact for your Mac and extract its DMG.
 
-Changing the version in `review-core/Cargo.toml` and both lockfiles also builds Windows and Linux and prepares a draft release when all four packages pass. Check the notes and publish the draft to make the direct links public. A manual run can build selected platforms or prepare a full draft on `review`. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
+Changing the version in `review-core/Cargo.toml` and both lockfiles also builds Windows and Linux and prepares a draft release when all four packages pass. Check the notes and publish the draft to make the direct links public. A manual run can build selected platforms or prepare a full draft on `review`. By default, both Mac packages build on Intel. The Apple Silicon package is cross-compiled and checked for architecture, signatures and dependencies. Select `native_apple_silicon` to build and launch-test it on an ARM64 runner. A matching `review-v*` version tag publishes the packages and SHA-256 files automatically.
 
 ## Development
 

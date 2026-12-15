@@ -319,14 +319,20 @@ impl Remote {
             .context("Révision de la revue indisponible.")?;
         validate_pair(base, head)?;
         let publication_url = (self.provider == Provider::GitLab).then_some(self.url.as_str());
-        engine::create_session(
+        let folder = engine::create_session(
             self.url.as_str(),
             publication_url,
             base,
             head,
             Some(archived),
             |destination| checkout(destination, base, head, Origin::Remote(self, archived)),
-        )
+        )?;
+        if self.provider == Provider::GitLab && !archived {
+            crate::Review::refresh_private(&folder).context(
+                "Actualisation des brouillons GitLab impossible. Ta copie reste disponible dans « Revues récentes ».",
+            )?;
+        }
+        Ok(folder)
     }
 
     fn fetch(&self, destination: &Path, base: &str, head: &str, archived: bool) -> Result<()> {

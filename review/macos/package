@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import tempfile
 
+from dmg import ARCHITECTURES, verify_app
+
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "Zed Review"
@@ -75,8 +77,14 @@ def resources(destination):
     (destination / "SOURCE").write_text("https://github.com/roukmoute/zed-review\n")
 
 
-def verify(app, stage, version):
-    run("codesign", "--verify", "--deep", "--strict", "--verbose=2", app)
+def verify(app, stage, version, architecture):
+    verify_app(app, version, architecture)
+    if architecture != platform.machine():
+        for name in EXECUTABLES:
+            run("otool", "-L", app / "Contents/MacOS" / name)
+        print(f"Cross-compiled {architecture} app verified statically on {platform.machine()}. "
+              "Launch test requires a native host.", flush=True)
+        return
     home = stage / "Test Home"
     home.mkdir()
     env = dict(os.environ, HOME=str(home), ZED_REVIEW_DATA=str(home / "Review Data"),
@@ -146,7 +154,7 @@ def package(bin_dir, output):
         run("ditto", "-c", "-k", "--keepParent", app, archive)
         extracted = stage / "Extracted"
         run("ditto", "-x", "-k", archive, extracted)
-        verify(extracted / app.name, stage, version[1])
+        verify(extracted / app.name, stage, version[1], ARCHITECTURES[arch])
         digest = hashlib.sha256()
         with archive.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):

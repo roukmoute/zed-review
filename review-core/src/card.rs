@@ -1,7 +1,9 @@
 //! Display-only views. The draft's original Markdown remains the only input
 //! to editing, saving and publication.
-use super::{Draft, Review, formatting};
+use super::{Draft, Review, appearance, formatting, source::Provider};
+use eframe::egui::Color32;
 use pulldown_cmark::{Event, Options, Parser, Tag};
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 pub(super) struct Change<'a> {
     pub range: Range<usize>,
@@ -57,6 +59,30 @@ pub(super) struct Card {
     pub markdown: String,
 }
 
+// Keep the saved location independent of the checkbox the user is changing.
+#[derive(Serialize, Deserialize)]
+pub(super) struct DraftBadge {
+    pub label: String,
+    pub synced: bool,
+}
+
+impl DraftBadge {
+    pub fn for_review(review: &Review, draft: &Draft) -> Option<Self> {
+        (review.provider == Some(Provider::GitLab) && review.available(draft)).then(|| Self {
+            label: draft.status(&review.link).into(),
+            synced: review.gitlab_draft(draft),
+        })
+    }
+
+    pub fn color(&self) -> Color32 {
+        if self.synced {
+            appearance::BLUE
+        } else {
+            appearance::AMBER
+        }
+    }
+}
+
 impl Draft {
     // The LSP gets many refresh requests per mouse movement. Read the
     // immutable Git snapshot once, only for drafts with suggestions.
@@ -66,12 +92,16 @@ impl Draft {
                 .next()
                 .and_then(|_| review.suggestion(self));
             let status = self.status(&review.link);
-            let icon = match status {
-                "Brouillon" => "🟡",
-                "Brouillon modifié" | "Brouillon · Dans la revue" => "🔵",
-                "Publié" => "🟢",
-                "Publié · Modifications locales" => "🔵",
-                _ => "⚪",
+            let icon = if self.published.is_some() {
+                "🟢"
+            } else if review.gitlab_draft(self)
+                || (review.provider == Some(Provider::GitHub) && review.in_review(self))
+            {
+                "🔵"
+            } else if self.target.is_some() {
+                "🟡"
+            } else {
+                "⚪"
             };
             let mut md = format!("{icon}  **{status}**   ·   {}", escaped(&self.title));
             if let Some(loc) = &self.location {

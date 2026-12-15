@@ -12,6 +12,7 @@ pub const ACCENT: Color32 = Color32::from_rgb(128, 227, 186);
 pub const ON_ACCENT: Color32 = Color32::from_rgb(17, 47, 37);
 pub const ACTIVE_BG: Color32 = Color32::from_rgb(31, 54, 49);
 pub const AMBER: Color32 = Color32::from_rgb(241, 196, 127);
+pub const BLUE: Color32 = Color32::from_rgb(143, 201, 255);
 pub const WARN: Color32 = Color32::from_rgb(251, 158, 144);
 
 pub fn semibold(size: f32) -> FontId {
@@ -81,10 +82,14 @@ pub fn install(ctx: &egui::Context) {
 }
 
 pub fn primary(ui: &mut Ui, name: &str, enabled: bool) -> bool {
+    colored_button(ui, name, enabled, ACCENT)
+}
+
+pub fn colored_button(ui: &mut Ui, name: &str, enabled: bool, fill: Color32) -> bool {
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(name).font(semibold(13.)).color(ON_ACCENT))
-            .fill(ACCENT)
+            .fill(fill)
             .stroke(Stroke::NONE)
             .corner_radius(7)
             .min_size(vec2(135., 36.)),

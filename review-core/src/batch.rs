@@ -225,10 +225,13 @@ impl Batch {
                     )
                 })?;
         }
-        // Unchecked drafts stay local, outside the next review. Do this only
-        // after every send succeeded so a partial failure can be resumed.
-        if !review.link.pending.is_empty() {
-            review.link.pending.clear();
+        // Unchecked private notes still belong to the review on GitLab.
+        let count_before = review.link.pending.len();
+        review
+            .link
+            .pending
+            .retain(|id| review.link.gitlab_drafts.contains_key(id));
+        if review.link.pending.len() != count_before {
             review.link.save(folder).context(
                 "Envoi confirmé. Impossible de réinitialiser la sélection des brouillons.",
             )?;
@@ -267,7 +270,7 @@ mod tests {
         assert_eq!(review.pending_count(), 1);
         assert!(review.in_review(draft));
         assert!(!review.in_review(review.latest_draft(&separate)?));
-        let error = Review::publish(folder, draft, &review.base, &review.head)
+        let error = Review::publish(folder, draft, &review.base, &review.head, false)
             .err()
             .context("A staged draft was published individually")?;
         assert!(error.to_string().contains("fait partie de la revue"));
@@ -288,19 +291,18 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn github_batch() -> Result<()> {
+    fn run_isolated(test: &str, cli: &str, fixture: &[u8]) -> Result<bool> {
         // Other tests run concurrently. Keep the fake CLI and review library
         // in a child process with no credentials or real gh on PATH.
         if env::var_os("ZED_REVIEW_BATCH_TEST").is_none() {
             let home = tempfile::tempdir()?;
             let root = home.path().canonicalize()?;
-            let client = root.join("gh");
-            fs::write(&client, include_bytes!("../../review/tests/review_gh.py"))?;
+            let client = root.join(cli);
+            fs::write(&client, fixture)?;
             fs::set_permissions(client, fs::Permissions::from_mode(0o700))?;
             std::os::unix::fs::symlink("/usr/bin/git", root.join("git"))?;
             let status = Command::new(env::current_exe()?)
-                .args(["--exact", "batch::tests::github_batch"])
+                .args(["--exact", test])
                 .env_clear()
                 .env("ZED_REVIEW_BATCH_TEST", "1")
                 .env("ZED_REVIEW_DATA", root.join("data"))
@@ -310,10 +312,117 @@ mod tests {
                 .env("HOME", &root)
                 .current_dir(&root)
                 .status()?;
-            ensure!(status.success(), "GitHub batch test failed");
-            return Ok(());
+            ensure!(status.success(), "{test} failed");
+            return Ok(true);
         }
         assert_eq!(env::var_os("PATH"), env::var_os("HOME"));
+        Ok(false)
+    }
+
+    #[test]
+    fn gitlab_private_drafts() -> Result<()> {
+        if run_isolated(
+            "batch::tests::gitlab_private_drafts",
+            "glab",
+            include_bytes!("../../review/tests/review_glab.py"),
+        )? {
+            return Ok(());
+        }
+        let demo = launcher::demo()?;
+        let session = engine::load_review(&demo)?;
+        let url = "https://gitlab.example/team/project/-/merge_requests/12";
+        let folder = source::import(
+            &demo.join("checkout"),
+            Some(url),
+            None,
+            &session.base,
+            &session.head,
+        )?;
+        let mut review = Review::load(&folder)?;
+        for body in ["selected", "unselected"] {
+            review
+                .link
+                .imports
+                .push(serde_json::from_value(json!({"body":body}))?);
+        }
+        review.link.save(&folder)?;
+        let remote = json!({
+            "mr": {"id":60, "iid":12, "web_url":url, "state":"opened",
+                "diff_refs":{"base_sha":session.base, "start_sha":session.base, "head_sha":session.head}},
+            "next":1, "drafts":{}, "threads":[]
+        });
+        fs::write("remote.json", serde_json::to_vec(&remote)?)?;
+        let review = Review::load(&folder)?;
+        let [first, other] = review.drafts.as_slice() else {
+            anyhow::bail!("unexpected number of imported drafts");
+        };
+        // A lost response must not trigger another POST, even after an edit.
+        fs::write("lost-response", "")?;
+        assert!(Review::sync_private(&folder, first, true).is_err());
+        fs::remove_file("lost-response")?;
+        assert!(!Review::load(&folder)?.gitlab_draft(first));
+        Review::save_dialog(&folder, first, "revised", true)?;
+        let reloaded = Review::load(&folder)?;
+        let revised = reloaded.latest_draft(first)?;
+        Review::sync_private(&folder, revised, true)?;
+        fs::write("reject", "")?;
+        assert!(Review::sync_private(&folder, other, true).is_err());
+        fs::remove_file("reject")?;
+        let current = Review::load(&folder)?;
+        assert!(current.gitlab_draft(revised));
+        assert!(current.link.draft_creations.is_empty());
+        assert!(!current.in_review(other));
+        assert_eq!(current.latest_draft(other)?.body, other.body);
+        Review::sync_private(&folder, other, true)?;
+        let read_remote =
+            || -> Result<Value> { Ok(serde_json::from_slice(&fs::read("remote.json")?)?) };
+        let mut remote = read_remote()?;
+        assert_eq!(remote["threads"], json!([]));
+        assert_eq!(remote["drafts"]["1"]["note"], revised.body);
+        remote["drafts"]["2"]["note"] = json!("edited on GitLab");
+        fs::write("remote.json", serde_json::to_vec(&remote)?)?;
+        Review::refresh_private(&folder)?;
+        let current = Review::load(&folder)?;
+        assert_eq!(current.latest_draft(other)?.body, "edited on GitLab");
+        assert_eq!(current.pending_count(), 2);
+
+        let selection = Selection {
+            decision: Decision::Comment,
+            summary: String::new(),
+            ids: vec![first.id.clone()],
+        };
+        Batch::new(&current, current.version()?, selection)?.publish(&folder)?;
+        let current = Review::load(&folder)?;
+        let sent = current.latest_draft(first)?;
+        assert!(sent.published.is_some() && current.editable(sent));
+        assert_eq!(current.link.note_ids[&first.id], 101);
+        assert!(current.gitlab_draft(current.latest_draft(other)?));
+        assert!(current.in_review(other));
+        let remote = read_remote()?;
+        assert_eq!(remote["threads"][0]["notes"][0]["body"], revised.body);
+        assert_eq!(remote["drafts"]["2"]["note"], "edited on GitLab");
+        assert_eq!(
+            fs::read_to_string("log")?.lines().collect::<Vec<_>>(),
+            [
+                "POST /draft_notes",
+                "PUT /draft_notes/1",
+                "POST /draft_notes",
+                "POST /draft_notes",
+                "PUT /draft_notes/1/publish"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn github_batch() -> Result<()> {
+        if run_isolated(
+            "batch::tests::github_batch",
+            "gh",
+            include_bytes!("../../review/tests/review_gh.py"),
+        )? {
+            return Ok(());
+        }
         let demo = launcher::demo()?;
         let session = engine::load_review(&demo)?;
         check_manual_drafts(&source::import(
@@ -390,7 +499,7 @@ mod tests {
             .context("missing summary")?;
         assert!(summary.published.is_some());
         Review::save_dialog(&folder, summary, "Two tests", false)?;
-        Review::publish(&folder, summary, &current.base, &current.head)?;
+        Review::publish(&folder, summary, &current.base, &current.head, false)?;
         submit(Decision::Approve, "", vec![])?;
         submit(Decision::Comment, "Looks good", vec![])?;
         let current = Review::load(&folder)?;

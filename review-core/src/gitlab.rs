@@ -6,6 +6,11 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use url::{Position, Url};
 
+mod drafts;
+pub(super) use drafts::{
+    DraftNote, delete_draft, find_draft, list_drafts, publish_draft, save_draft,
+};
+
 const MAX_OFFSET: u32 = 100;
 
 pub(super) fn suggestion_block(source: &str, diff: &str, start: u32, end: u32) -> Option<String> {
@@ -188,7 +193,10 @@ impl<'a> MergeRequest<'a> {
     }
 
     fn refs(&self, base: &str, head: &str) -> Result<Value> {
-        let mut metadata = self.snapshot()?;
+        Self::checked_refs(&mut self.snapshot()?, base, head)
+    }
+
+    fn checked_refs(metadata: &mut Value, base: &str, head: &str) -> Result<Value> {
         ensure!(
             metadata["state"] == "opened",
             "Cette MR n’est plus ouverte."
@@ -209,6 +217,7 @@ impl<'a> MergeRequest<'a> {
         body: &str,
         diffs: &[u8],
         refs: &Value,
+        include_range: bool,
     ) -> Result<(String, Value)> {
         let mut endpoint = format!("{}/discussions", self.endpoint);
         let mut payload = json!({"body": body});
@@ -222,7 +231,7 @@ impl<'a> MergeRequest<'a> {
                 endpoint.push_str(&format!("/{discussion}/notes"));
             }
             Target::Inline { path, start, end } => {
-                let mut anchor = position(diffs, path, *start, *end, body)?;
+                let mut anchor = position(diffs, path, *start, *end, body, include_range)?;
                 let start_sha = refs["start_sha"]
                     .as_str()
                     .context("Révision cible GitLab absente")?;
@@ -262,7 +271,7 @@ impl<'a> MergeRequest<'a> {
         };
         // Sharing a diff across a batch must never skip the per-comment HEAD check.
         let refs = self.refs(base, head)?;
-        let (endpoint, payload) = self.comment(target, body, diffs, &refs)?;
+        let (endpoint, payload) = self.comment(target, body, diffs, &refs, false)?;
         let posted = self.post(&endpoint, &payload, false, before_post)?;
         let receipt = match &posted["id"] {
             Value::String(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
@@ -414,7 +423,14 @@ impl<'a> MergeRequest<'a> {
             ])
             .stdin(Stdio::piped());
         before_send()?;
-        let mut child = request.spawn().context("Impossible de lancer glab")?;
+        let is_draft = endpoint
+            .strip_prefix(&self.endpoint)
+            .is_some_and(|suffix| suffix.starts_with("/draft_notes"));
+        let mut child = match request.spawn() {
+            Ok(child) => child,
+            Err(_) if is_draft => bail!(Rejected("Impossible de lancer glab.")),
+            Err(error) => return Err(error).context("Impossible de lancer glab"),
+        };
         let sent = child
             .stdin
             .take()
@@ -431,6 +447,15 @@ impl<'a> MergeRequest<'a> {
                 .nth(1)
                 .and_then(|code| code.parse::<u16>().ok());
             match status {
+                Some(400..=405 | 409 | 422 | 429) if is_draft => bail!(Rejected(
+                    "GitLab a refusé l’opération sur le brouillon. Vérifie les droits du compte et la version de la MR."
+                )),
+                Some(204) if is_draft && sent.is_ok() && result.status.success() => {
+                    return Ok(Value::Null);
+                }
+                _ if is_draft && !matches!(status, Some(200..=299)) => {
+                    bail!("Opération non confirmée. Vérifie les brouillons de la MR dans GitLab.");
+                }
                 Some(409) => bail!(Rejected(
                     "GitLab a refusé la décision. Actualise la MR pour vérifier sa version."
                 )),
@@ -467,7 +492,7 @@ impl<'a> MergeRequest<'a> {
         }
         ensure!(
             sent.is_ok() && result.status.success(),
-            "Publication non confirmée. Vérifie la MR dans GitLab."
+            "Opération non confirmée. Vérifie la MR dans GitLab."
         );
         value.context("Réponse GitLab illisible")
     }
@@ -512,7 +537,7 @@ impl<'a> MergeRequest<'a> {
         let refs = self.refs(base, head)?;
         for draft in drafts {
             let target = draft.target.as_ref().context("Ancre ou fil introuvable.")?;
-            self.comment(target, &draft.body, &diffs, &refs)
+            self.comment(target, &draft.body, &diffs, &refs, false)
                 .with_context(|| format!("Vérifie le commentaire « {} ».", draft.title))?;
         }
         if decision != Decision::Comment {
@@ -643,7 +668,14 @@ fn suggestion_anchor(body: &str, start: u32, end: u32) -> Result<Option<u32>> {
     Ok(required)
 }
 
-fn position(diffs: &[u8], path: &str, start: u32, end: u32, body: &str) -> Result<Value> {
+fn position(
+    diffs: &[u8],
+    path: &str,
+    start: u32,
+    end: u32,
+    body: &str,
+    include_range: bool,
+) -> Result<Value> {
     let required = suggestion_anchor(body, start, end)?;
     // Older versions of glab print one JSON array per page.
     for page in serde_json::Deserializer::from_slice(diffs).into_iter::<Vec<Value>>() {
@@ -669,34 +701,94 @@ fn position(diffs: &[u8], path: &str, start: u32, end: u32, body: &str) -> Resul
             if let Some(old) = old {
                 position["old_line"] = json!(old);
             }
+            if include_range
+                && start < end
+                && let (Some(first), Some(last)) =
+                    (diff_line(diff, start, start), diff_line(diff, end, end))
+                && first.hunk == last.hunk
+            {
+                use sha1::{Digest, Sha1};
+                let hash = format!("{:x}", Sha1::digest(path.as_bytes()));
+                position["line_range"] = json!({
+                    "start": first.endpoint(&hash), "end": last.endpoint(&hash)
+                });
+                // GitLab's range marker belongs on the last line. An explicit
+                // suggestion offset, however, must retain its replacement anchor.
+                if required.is_none() {
+                    position["new_line"] = json!(last.new);
+                    if last.added {
+                        if let Some(fields) = position.as_object_mut() {
+                            fields.remove("old_line");
+                        }
+                    } else {
+                        position["old_line"] = json!(last.old);
+                    }
+                }
+            }
             return Ok(position);
         }
     }
     bail!("Fichier absent du diff GitLab. Vérifie l’ancre.")
 }
 
-// GitLab expects both coordinates on context lines and only new_line on additions.
+struct DiffLine {
+    hunk: usize,
+    old: u32,
+    new: u32,
+    added: bool,
+}
+
+impl DiffLine {
+    fn endpoint(&self, hash: &str) -> Value {
+        // The legacy line code includes both diff counters even though
+        // additions have no corresponding old_line.
+        json!({
+            "line_code": format!("{hash}_{}_{}", self.old, self.new),
+            "type": self.added.then_some("new"),
+            "old_line": (!self.added).then_some(self.old),
+            "new_line": self.new,
+        })
+    }
+}
+
 fn anchor(diff: &str, start: u32, end: u32) -> Option<(u32, Option<u32>)> {
+    let line = diff_line(diff, start, end)?;
+    Some((line.new, (!line.added).then_some(line.old)))
+}
+
+fn diff_line(diff: &str, start: u32, end: u32) -> Option<DiffLine> {
     let mut counters = None;
     let mut context = None;
-    for line in diff.lines() {
+    for (index, line) in diff.lines().enumerate() {
         if let Some(header) = line.strip_prefix("@@ -") {
             let (old, new) = header.split_once(" +")?;
             let number = |range: &str| range.split(',').next()?.parse::<u32>().ok();
-            counters = Some((number(old)?, number(new.split_once(" @@")?.0)?));
+            counters = Some((index, number(old)?, number(new.split_once(" @@")?.0)?));
             continue;
         }
-        let Some((old, new)) = &mut counters else {
+        let Some((hunk, old, new)) = &mut counters else {
             continue;
         };
         let in_range = (start..=end).contains(new);
         match line.as_bytes().first()? {
-            b'+' if in_range => return Some((*new, None)),
+            b'+' if in_range => {
+                return Some(DiffLine {
+                    hunk: *hunk,
+                    new: *new,
+                    old: *old,
+                    added: true,
+                });
+            }
             b'+' => *new = new.checked_add(1)?,
             b'-' => *old = old.checked_add(1)?,
             b' ' => {
                 if in_range && context.is_none() {
-                    context = Some((*new, Some(*old)));
+                    context = Some(DiffLine {
+                        hunk: *hunk,
+                        new: *new,
+                        old: *old,
+                        added: false,
+                    });
                 }
                 *new = new.checked_add(1)?;
                 *old = old.checked_add(1)?;
@@ -745,11 +837,39 @@ mod tests {
     }
 
     #[test]
+    fn draft_ranges_use_both_diff_counters_and_keep_suggestion_offsets() -> Result<()> {
+        let diff = "@@ -2,1 +3,2 @@\n+added\n context";
+        let page = json!([{"old_path":"old","new_path":"new","diff":diff}]).to_string();
+        let at = |body| position(page.as_bytes(), "new", 3, 4, body, true);
+        let ordinary = at("Comment")?;
+        assert_eq!(ordinary["new_line"], 4);
+        assert_eq!(ordinary["old_line"], 2);
+        assert_eq!(
+            ordinary["line_range"],
+            json!({
+                "start": {
+                    "line_code":"c2a6b03f190dfb2b4aa91f8af8d477a9bc3401dc_2_3",
+                    "type":"new", "old_line":null, "new_line":3
+                },
+                "end": {
+                    "line_code":"c2a6b03f190dfb2b4aa91f8af8d477a9bc3401dc_2_4",
+                    "type":null, "old_line":2, "new_line":4
+                }
+            })
+        );
+        let suggestion = at("~~~suggestion:-0+1\nreplacement\n~~~")?;
+        assert_eq!(suggestion["new_line"], 3);
+        assert!(suggestion.get("old_line").is_none());
+        assert_eq!(ordinary["line_range"], suggestion["line_range"]);
+        Ok(())
+    }
+
+    #[test]
     fn posting_a_suggestion_never_silently_moves_the_replacement() -> Result<()> {
         let body = "Préambule\n\n```suggestion:-1+0\nreplacement\n```";
         let at = |diff: &str, body: &str| {
             let page = json!([{"old_path":"old","new_path":"new","diff":diff}]);
-            position(page.to_string().as_bytes(), "new", 3, 4, body)
+            position(page.to_string().as_bytes(), "new", 3, 4, body, false)
         };
         let diff = "@@ -2 +3,2 @@\n+added\n context";
         let pos = at(diff, body)?;
@@ -772,7 +892,7 @@ mod tests {
             "[]\n{}",
             json!([{"old_path":"old","new_path":"new","diff":diff}])
         );
-        let at = |path, from, to| position(pages.as_bytes(), path, from, to, "");
+        let at = |path, from, to| position(pages.as_bytes(), path, from, to, "", false);
         assert_eq!(
             at("new", 11, 14)?,
             json!({

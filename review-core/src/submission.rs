@@ -1,5 +1,5 @@
 //! Only the final action sends the selection to the LSP for validation and publication.
-use super::{Decision, Review, batch, source::Provider};
+use super::{Decision, Review, batch, card::DraftBadge, source::Provider};
 use crate::appearance::{
     self, ACCENT, ACTIVE_BG, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
 };
@@ -21,6 +21,7 @@ struct Item {
     title: String,
     destination: String,
     body: String,
+    badge: Option<DraftBadge>,
     #[serde(default)]
     checked: bool,
 }
@@ -83,6 +84,7 @@ fn content_for_review(review: &Review) -> Result<Content> {
                 title: draft.title.clone(),
                 destination: draft.destination.clone(),
                 body: draft.body.clone(),
+                badge: DraftBadge::for_review(review, draft),
                 checked: review.in_review(draft),
             })
             .collect(),
@@ -259,8 +261,15 @@ impl Submission {
                     .font(semibold(14.))
                     .color(ACCENT),
             );
-            if count < total && ui.available_width() > 425. {
-                ui.colored_label(MUTED, "Les autres brouillons restent locaux.");
+            if count < total && ui.available_width() > 455. {
+                ui.colored_label(
+                    MUTED,
+                    if provider == Provider::GitLab {
+                        "Seuls les brouillons cochés seront publiés."
+                    } else {
+                        "Les autres brouillons restent locaux."
+                    },
+                );
             }
             if total > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -294,10 +303,13 @@ impl Submission {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for item in &mut self.content.drafts {
-                    let (fill, stroke) = if item.checked {
-                        (ACTIVE_BG, ACCENT)
-                    } else {
+                    let (fill, stroke) = if !item.checked {
                         (SURFACE, BORDER)
+                    } else if let Some(badge) = &item.badge {
+                        let color = badge.color();
+                        (color.gamma_multiply(0.10), color)
+                    } else {
+                        (ACTIVE_BG, ACCENT)
                     };
                     Frame::new()
                         .fill(fill)
@@ -308,7 +320,18 @@ impl Submission {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 4.;
                             let mut label = LayoutJob::default();
-                            label.append(&item.title, 0., TextFormat::simple(semibold(14.), INK));
+                            if let Some(badge) = &item.badge {
+                                label.append(
+                                    &format!("●  {}", badge.label),
+                                    0.,
+                                    TextFormat::simple(semibold(12.), badge.color()),
+                                );
+                            }
+                            label.append(
+                                &item.title,
+                                if item.badge.is_some() { 14. } else { 0. },
+                                TextFormat::simple(semibold(14.), INK),
+                            );
                             label.append(
                                 &item.destination,
                                 16.,
@@ -448,20 +471,20 @@ impl eframe::App for Submission {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Draft, Handoff, Target};
+    use crate::{Draft, Handoff, Target, appearance::BLUE, gitlab::DraftNote};
 
-    #[test]
-    fn only_pending_drafts_are_preselected_across_the_dialog_pipe() -> Result<()> {
+    fn sample_review(provider: Provider, url: &str) -> Review {
         let draft = |id: &str| Draft {
             id: id.into(),
+            body: "Texte".into(),
             target: Some(Target::General),
             ..Draft::default()
         };
         let mut review = Review {
             folder: Default::default(),
             runtime: Default::default(),
-            url: "https://github.com/acme/demo/pull/42".into(),
-            provider: Some(Provider::GitHub),
+            url: url.into(),
+            provider: Some(provider),
             head: String::new(),
             base: String::new(),
             warning: String::new(),
@@ -478,6 +501,12 @@ mod tests {
             .receipts
             .insert("sent".into(), Some("71".into()));
         review.link.receipts.insert("uncertain".into(), None);
+        review
+    }
+
+    #[test]
+    fn only_pending_drafts_are_preselected_across_the_dialog_pipe() -> Result<()> {
+        let mut review = sample_review(Provider::GitHub, "https://github.com/acme/demo/pull/42");
         let fresh = content_for_review(&review)?;
         assert_eq!(fresh.drafts.len(), 2);
         assert!(fresh.drafts.iter().all(|draft| !draft.checked));
@@ -486,6 +515,7 @@ mod tests {
         write_line(&mut pipe, &content_for_review(&review)?)?;
         let mut dialog: Content = serde_json::from_slice(&pipe)?;
         assert!(dialog.uncertain);
+        assert!(dialog.drafts.iter().all(|draft| draft.badge.is_none()));
         assert_eq!(
             dialog
                 .drafts
@@ -509,6 +539,45 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["added"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_confirmed_matching_gitlab_drafts_are_blue() -> Result<()> {
+        let mut review = sample_review(
+            Provider::GitLab,
+            "https://gitlab.example/acme/demo/-/merge_requests/42",
+        );
+        let checked_badge = |review: &Review| -> Result<DraftBadge> {
+            content_for_review(review)?
+                .drafts
+                .into_iter()
+                .find(|item| item.checked)
+                .and_then(|item| item.badge)
+                .context("missing checked draft badge")
+        };
+        // A preselected local draft from v0.4 has no private copy on GitLab.
+        review.link.pending.insert("added".into());
+        let local = checked_badge(&review)?;
+        assert_eq!(local.color(), AMBER);
+        assert!(local.label.starts_with("Brouillon local"));
+
+        review.link.gitlab_drafts.insert(
+            "added".into(),
+            DraftNote {
+                id: 12,
+                author_id: 7,
+                body: "Texte".into(),
+            },
+        );
+        let synced = checked_badge(&review)?;
+        assert_eq!(synced.color(), BLUE);
+        assert_eq!(synced.label, "Brouillon GitLab");
+
+        review.drafts[1].body = "Modification".into();
+        let changed = checked_badge(&review)?;
+        assert_eq!(changed.color(), AMBER);
+        assert!(changed.label.contains("Modifications locales"));
         Ok(())
     }
 }

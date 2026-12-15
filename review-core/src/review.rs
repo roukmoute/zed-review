@@ -13,6 +13,7 @@ mod gitlab;
 mod launcher;
 mod library;
 mod lsp;
+mod private_drafts;
 mod source;
 mod submission;
 
@@ -70,6 +71,12 @@ struct Handoff {
     // supply this set, even when they append drafts to an active review.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pending: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    gitlab_drafts: BTreeMap<String, gitlab::DraftNote>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    draft_creations: BTreeMap<String, private_drafts::Creation>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    missing_drafts: BTreeSet<String>,
     // Retain receipts across filters and rounds. None means a POST was
     // attempted but its outcome is unknown, so a retry could duplicate it.
     receipts: BTreeMap<String, Option<String>>,
@@ -284,9 +291,18 @@ impl Draft {
             Some(Some(_)) => "Publié",
             Some(None) => "Envoi incertain, vérifier sur la plateforme",
             None if self.target.is_none() => "Ancre ou fil introuvable, lecture seule",
-            None if link.pending.contains(&self.id) => "Brouillon · Dans la revue",
-            None if link.edits.contains_key(&self.id) => "Brouillon modifié",
-            None => "Brouillon",
+            None if link.missing_drafts.contains(&self.id) => {
+                "Brouillon local · Introuvable sur GitLab"
+            }
+            None if link.draft_creations.contains_key(&self.id) => {
+                "Brouillon local · Synchronisation à vérifier"
+            }
+            None => match link.gitlab_drafts.get(&self.id) {
+                Some(remote) if remote.body == self.body => "Brouillon GitLab",
+                Some(_) => "Brouillon GitLab · Modifications locales",
+                None if link.pending.contains(&self.id) => "Brouillon local · Dans la revue",
+                None => "Brouillon local",
+            },
         }
     }
 
@@ -515,6 +531,10 @@ impl Review {
     }
 
     fn set_pending(&mut self, draft: &Draft, included: bool) -> Result<bool> {
+        // The private note joins or leaves the selection only after GitLab confirms.
+        if self.needs_sync(draft, included) {
+            return Ok(false);
+        }
         if included {
             ensure!(
                 self.available(draft),
@@ -719,7 +739,13 @@ impl Review {
         Ok(())
     }
 
-    fn publish(folder: &Path, draft: &Draft, base: &str, head: &str) -> Result<String> {
+    fn publish(
+        folder: &Path,
+        draft: &Draft,
+        base: &str,
+        head: &str,
+        from_editor: bool,
+    ) -> Result<String> {
         let _lock = engine::acquire_review(folder)?;
         // A click can come from an older card. Resolve the saved text under
         // the same lock as the receipt, even before the next LSP refresh.
@@ -745,7 +771,10 @@ impl Review {
             "Brouillon déjà envoyé ou indisponible."
         );
         ensure!(
-            !current.in_review(&latest),
+            !current.in_review(&latest)
+                || (from_editor
+                    && provider == Provider::GitLab
+                    && current.link.gitlab_drafts.contains_key(&latest.id)),
             "Ce brouillon fait partie de la revue. Utilise « Envoyer la revue… »."
         );
         latest.check_editor(provider)?;
@@ -782,6 +811,9 @@ impl Review {
     }
 
     fn record_publication(&mut self, draft: &Draft, receipt: String, note_id: Option<u64>) {
+        self.link.gitlab_drafts.remove(&draft.id);
+        self.link.missing_drafts.remove(&draft.id);
+        self.link.draft_creations.remove(&draft.id);
         self.link.pending.remove(&draft.id);
         self.link.receipts.insert(draft.id.clone(), Some(receipt));
         if let Some(note) = note_id {
@@ -799,14 +831,18 @@ impl Review {
         );
         let provider = self.remote()?;
         draft.check_editor(provider)?;
+        let private = self.private_for_submission(draft)?;
         let before = || {
             check_checkout(&self.folder.join("checkout"), &self.head)?;
             draft.check_editor(provider)?;
             self.link.receipts.insert(draft.id.clone(), None);
             self.link.save(&self.folder)
         };
-        let result = match destination {
-            Destination::GitLab(diffs) => gitlab::publish(
+        let result = match (destination, private.as_ref()) {
+            (Destination::GitLab(_), Some(previous)) => {
+                gitlab::publish_draft(&self.url, &self.base, &self.head, draft, previous, before)
+            }
+            (Destination::GitLab(diffs), None) => gitlab::publish(
                 &self.url,
                 &self.base,
                 &self.head,
@@ -815,7 +851,7 @@ impl Review {
                 diffs.as_deref(),
                 before,
             ),
-            Destination::GitHub(pull) => pull.publish(draft, before),
+            (Destination::GitHub(pull), _) => pull.publish(draft, before),
         };
         match result {
             Ok((receipt, note_id)) => {
@@ -825,7 +861,9 @@ impl Review {
                     .context("Commentaire publié, enregistrement local impossible")
             }
             Err(error) => {
-                if github::rejected(&error) && self.link.receipts.remove(&draft.id).is_some() {
+                if (github::rejected(&error) || gitlab::rejected(&error))
+                    && self.link.receipts.remove(&draft.id).is_some()
+                {
                     self.link.save(&self.folder)?;
                 }
                 Err(error)

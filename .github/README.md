@@ -8,7 +8,7 @@ Review code in the editor, keep your notes next to the lines they describe and f
 | --- | --- | --- |
 | Local Git repository | Select two revisions, annotate code and export Markdown | Git |
 | GitHub.com pull request | Annotate, publish selected comments, update a published note, approve or request changes | Git access and authenticated `gh` |
-| GitLab merge request | Annotate, publish selected comments, update a published note, approve or request changes | Git access and authenticated `glab` for the host |
+| GitLab merge request | Save private GitLab drafts, publish selected comments, update a published note, approve or request changes | Git access and authenticated `glab` for the host |
 | [JSON import](../review/README.md#import-drafts) | Bring in draft comments from another tool | A local repository containing both commits |
 
 Every review supports local drafts and Markdown export. Opening a remote review downloads the code without posting comments or importing discussion history.
@@ -74,12 +74,12 @@ By default a local review compares HEAD with its first parent. An independent ch
 ## Review a change
 
 1. Hover over the left margin and click **+**, drag it across several lines, or select code and click **+** on the selection.
-2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** (**Cmd+S** on macOS) saves a local draft. Click the pencil on a card to edit it.
+2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** (**Cmd+S** on macOS) saves according to the review checkbox. Click the pencil on a card to edit it.
 3. Reopen the library and choose **Copier en Markdown** to copy the review. The command line also supports `--list`, `--open ID` and `--export ID`.
-4. On a GitHub pull request or GitLab merge request, leave **Démarrer une revue** checked when saving the first comment. New comments then default to **Ajouter à la revue**. Use the square plus or minus on a card to include or remove an existing draft. Imported comments start outside the selection.
+4. On a GitLab merge request, leave **Démarrer une revue** or **Ajouter à la revue** checked and save to create a private draft on GitLab. An amber **Brouillon local** turns blue (**Brouillon GitLab**) when GitLab confirms the save. Click the square plus on an imported or local draft to send it privately. The square minus removes the private draft from GitLab and keeps your local copy. On GitHub, the same selection stays local until you publish.
 5. **Terminer la revue…** saves the current draft and opens the same chooser as **Envoyer la revue…** in the toolbar. Included drafts appear first, already checked. Choose **Commenter**, **Approuver** or **Demander des modifications**. Only the final send button publishes this selection. Cancel to continue later.
 
-To keep a draft separate, uncheck the review option and save. This also exposes **Publier sur GitHub** or **Publier sur GitLab** for sending one comment immediately. Published cards stay visible. To correct one, click the pencil and then **Mettre à jour**.
+To keep a draft separate, uncheck the review option and save. This also exposes **Publier sur GitHub** or **Publier sur GitLab** for sending one comment immediately. Unchecked GitLab drafts stay private when you send a selection. Published cards stay visible in green. To correct one, click the pencil and then **Mettre à jour**.
 
 ![GitHub review dialog with one selected draft and a request for changes](../review/github.png)
 

@@ -14,6 +14,10 @@ on:
         type: choice
         options: [all, macos, windows, linux]
         default: all
+      native_apple_silicon:
+        description: Use an ARM64 runner to launch-test the Apple Silicon app
+        type: boolean
+        default: false
       draft:
         description: Prepare a draft release when all packages pass
         type: boolean
@@ -105,7 +109,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: macos, runner: macos-15, arch: aarch64, format: dmg, jobs: 2 }
+          # Intel runners can target both architectures even when hosted ARM64 runners are unavailable.
+          - os: macos
+            runner: ${{ inputs.native_apple_silicon && 'macos-15' || 'macos-26-intel' }}
+            arch: aarch64
+            format: dmg
+            jobs: ${{ inputs.native_apple_silicon && 2 || 3 }}
           - { os: macos, runner: macos-26-intel, arch: x86_64, format: dmg, jobs: 3 }
           - { os: windows, runner: windows-2025, arch: x86_64, format: exe, jobs: 3 }
     runs-on: ${{ matrix.runner }}
@@ -123,12 +132,12 @@ jobs:
         with:
           name: dependency-notices
           path: assets
-      - name: Build, ad-hoc sign and test on macOS
+      - name: Build, ad-hoc sign and verify the macOS app
         if: runner.os == 'macOS' && needs.notices.outputs.packages != 'windows'
         run: |
           df -h .
           xcodebuild -version
-          python3 review/build-native.py
+          python3 review/build-native.py --macos-arch ${{ matrix.arch }}
       - name: Build, mount and verify the macOS disk image
         if: runner.os == 'macOS' && needs.notices.outputs.packages != 'windows'
         run: python3 review/macos/dmg.py --archive target/zed-review-macos-${{ matrix.arch }}.zip --output target
@@ -235,7 +244,7 @@ jobs:
           pattern: zed-review-*
           merge-multiple: true
           path: dist
-      - name: Verify and upload all four tested packages
+      - name: Verify and upload all four packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

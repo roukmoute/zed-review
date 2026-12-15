@@ -3,11 +3,13 @@
 //! Only the original LSP can validate the destination and publish remotely.
 use super::{
     Draft, Review,
+    card::DraftBadge,
     formatting::{self, Format},
     source::Provider,
 };
 use crate::appearance::{
-    self, ACCENT, ACTIVE_BG, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
+    self, ACCENT, ACTIVE_BG, AMBER, BLUE, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN,
+    semibold,
 };
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::{Sender, bounded};
@@ -32,6 +34,7 @@ struct Content {
     editable: bool,
     provider: Option<Provider>,
     published_body: Option<String>,
+    badge: Option<DraftBadge>,
     #[serde(default)]
     pending_count: usize,
     #[serde(default)]
@@ -49,6 +52,44 @@ impl Content {
         // has already started a review.
         (self.provider.is_some() && self.editable && self.published_body.is_none())
             .then_some(self.creating || self.in_review)
+    }
+
+    fn status(&self) -> (&str, egui::Color32) {
+        if let Some(published) = &self.published_body {
+            return if published == &self.body {
+                ("Publié", ACCENT)
+            } else {
+                ("Publié · Modifications locales", ACCENT)
+            };
+        }
+        if self.creating {
+            ("Nouveau commentaire", MUTED)
+        } else if let Some(badge) = &self.badge {
+            (&badge.label, badge.color())
+        } else if self.in_review {
+            ("Brouillon dans la revue", BLUE)
+        } else if self.editable {
+            ("Brouillon local", AMBER)
+        } else {
+            ("Lecture seule", MUTED)
+        }
+    }
+
+    fn save_label(&self, choice: Option<bool>) -> (&'static str, egui::Color32) {
+        if self.published_body.is_some() {
+            ("Enregistrer localement", ACCENT)
+        } else if self.provider == Some(Provider::GitLab) {
+            match choice {
+                Some(true) if self.badge.as_ref().is_some_and(|badge| badge.synced) => {
+                    ("Mettre à jour le brouillon GitLab", BLUE)
+                }
+                Some(true) => ("Enregistrer le brouillon sur GitLab", BLUE),
+                _ if self.in_review => ("Garder uniquement en local", AMBER),
+                _ => ("Enregistrer en local", AMBER),
+            }
+        } else {
+            ("Enregistrer le brouillon", ACCENT)
+        }
     }
 }
 
@@ -100,6 +141,7 @@ pub(super) fn open(
         provider: review.provider,
         editable: creating || review.editable(draft),
         published_body: draft.published.as_ref().map(|p| p.body.clone()),
+        badge: DraftBadge::for_review(review, draft),
         pending_count: review.pending_count(),
         in_review: review.in_review(draft),
         title: draft.title.clone(),
@@ -269,11 +311,7 @@ impl Editor {
     }
 
     fn header(&self, ui: &mut Ui) {
-        let (background, color) = if self.content.read_only {
-            (egui::Color32::from_rgb(62, 50, 37), AMBER)
-        } else {
-            (ACTIVE_BG, ACCENT)
-        };
+        let (status, color) = self.content.status();
         let title = |ui: &mut Ui, size| {
             ui.add(
                 egui::Label::new(
@@ -287,26 +325,14 @@ impl Editor {
         };
         ui.horizontal(|ui| {
             Frame::new()
-                .fill(background)
+                .fill(color.gamma_multiply(0.13))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(if let Some(published) = &self.content.published_body {
-                            if published == &self.content.body {
-                                "●   Publié"
-                            } else {
-                                "●   Publié · Modifications locales"
-                            }
-                        } else if self.content.in_review && self.content.read_only {
-                            "●   Brouillon dans la revue"
-                        } else if self.content.editable {
-                            "●   Brouillon local"
-                        } else {
-                            "Lecture seule"
-                        })
-                        .font(semibold(12.))
-                        .color(color),
+                        RichText::new(format!("●   {status}"))
+                            .font(semibold(12.))
+                            .color(color),
                     );
                 });
             ui.label(
@@ -544,26 +570,38 @@ impl Editor {
         };
         ui.horizontal(|ui| {
             let count = self.content.pending_count;
-            let label = if count == 0 {
+            let gitlab = self.content.provider == Some(Provider::GitLab);
+            let label = if gitlab && self.content.in_review {
+                "Conserver dans la revue"
+            } else if count == 0 {
                 "Démarrer une revue"
             } else {
                 "Ajouter à la revue"
             };
-            ui.checkbox(include, RichText::new(label).font(semibold(14.)));
+            let color = match (gitlab, *include) {
+                (true, true) => BLUE,
+                (true, false) => AMBER,
+                _ => INK,
+            };
+            ui.checkbox(
+                include,
+                RichText::new(label).font(semibold(14.)).color(color),
+            );
             if count > 0 {
                 ui.label(
                     RichText::new(format!("{} en attente", super::batch::count(count)))
-                        .color(ACCENT)
+                        .color(if gitlab { MUTED } else { ACCENT })
                         .size(13.),
                 );
             }
             ui.separator();
-            let hint = if *include {
-                "Le brouillon reste local jusqu’à l’envoi de la revue."
-            } else if self.content.in_review {
-                "Enregistrer retirera ce brouillon de la revue."
-            } else {
-                "Ce brouillon sera enregistré à part."
+            let hint = match (gitlab, *include, self.content.in_review) {
+                (true, true, _) => "Visible uniquement par toi dans la MR.",
+                (true, false, true) => "Enregistrer ne gardera que la copie locale.",
+                (true, false, false) => "Le brouillon restera sur cet appareil.",
+                (false, true, _) => "Le brouillon reste local jusqu’à l’envoi de la revue.",
+                (false, false, true) => "Enregistrer retirera ce brouillon de la revue.",
+                (false, false, false) => "Ce brouillon sera enregistré à part.",
             };
             ui.label(RichText::new(hint).size(12.).color(MUTED));
         });
@@ -572,13 +610,9 @@ impl Editor {
     fn buttons(&self, ui: &mut Ui) -> Option<Action> {
         let valid = !self.content.body.trim().is_empty();
         let published = self.content.published_body.as_ref();
-        let save_label = if published.is_some() {
-            "Enregistrer localement"
-        } else {
-            "Enregistrer le brouillon"
-        };
-        let save =
-            appearance::primary(ui, save_label, valid).then(|| Action::save(self.review_choice));
+        let (save_label, color) = self.content.save_label(self.review_choice);
+        let save = appearance::colored_button(ui, save_label, valid, color)
+            .then(|| Action::save(self.review_choice));
         let Some(provider) = self.content.provider else {
             return save;
         };
@@ -591,7 +625,11 @@ impl Editor {
             (None, Some(true)) => (
                 Action::Finish,
                 "Terminer la revue…".into(),
-                "Enregistrer ce brouillon et choisir les commentaires et la décision avant l’envoi.",
+                if provider == Provider::GitLab {
+                    "Enregistrer le brouillon privé sur GitLab puis choisir les commentaires et la décision avant l’envoi."
+                } else {
+                    "Enregistrer ce brouillon et choisir les commentaires et la décision avant l’envoi."
+                },
             ),
             _ => (
                 Action::Publish,
@@ -809,6 +847,33 @@ mod tests {
             content.published_body = Some("Publié".into());
             assert_eq!(content.review_choice(), None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_status_is_independent_of_the_next_gitlab_action() -> Result<()> {
+        let mut content: Content = serde_json::from_value(json!({
+            "creating": false, "read_only": false, "editable": true, "provider": "GitLab",
+            "title": "Titre", "destination": "main.rs:2", "url": "", "body": "Texte",
+            "badge": {"label": "Brouillon local", "synced": false}
+        }))?;
+        assert_eq!(content.save_label(Some(true)).1, BLUE);
+        assert_eq!(content.status(), ("Brouillon local", AMBER));
+
+        content.in_review = true;
+        content.badge = Some(DraftBadge {
+            label: "Brouillon GitLab".into(),
+            synced: true,
+        });
+        assert_eq!(
+            content.save_label(Some(false)),
+            ("Garder uniquement en local", AMBER)
+        );
+        assert_eq!(content.status(), ("Brouillon GitLab", BLUE));
+
+        content.badge = None;
+        content.published_body = Some(content.body.clone());
+        assert_eq!(content.status(), ("Publié", ACCENT));
         Ok(())
     }
 

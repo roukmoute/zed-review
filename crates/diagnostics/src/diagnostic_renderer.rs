@@ -224,6 +224,7 @@ impl editor::DiagnosticRenderer for DiagnosticRenderer {
 #[derive(Clone)]
 struct ReviewActions {
     github: bool,
+    gitlab_draft: bool,
     group_id: usize,
     arguments: Vec<serde_json::Value>,
     available: bool,
@@ -238,6 +239,7 @@ impl ReviewActions {
         let data = diagnostic.data.as_ref()?;
         Some(Self {
             github: data["provider"] == "GitHub",
+            gitlab_draft: data["gitlabDraft"] == true,
             group_id: diagnostic.group_id,
             arguments: vec![
                 data.get("runId")?.as_str()?.into(),
@@ -294,6 +296,8 @@ impl ReviewActions {
                     IconName::Pencil,
                     if self.published {
                         "Modifier le commentaire publié"
+                    } else if self.gitlab_draft {
+                        "Modifier le brouillon privé sur GitLab"
                     } else {
                         "Modifier le brouillon"
                     },
@@ -315,13 +319,23 @@ impl ReviewActions {
                     action(
                         TOGGLE_PENDING,
                         IconName::SquareMinus,
-                        "Retirer de la revue et conserver le brouillon",
+                        if self.github {
+                            "Retirer de la revue et conserver le brouillon"
+                        } else if self.gitlab_draft {
+                            "Retirer le brouillon privé de GitLab et le garder en local"
+                        } else {
+                            "Retirer de la revue et ne conserver que la copie locale"
+                        },
                     )
                 } else {
                     action(
                         TOGGLE_PENDING,
                         IconName::SquarePlus,
-                        "Ajouter à la revue sans publier",
+                        if self.github {
+                            "Ajouter à la revue sans publier"
+                        } else {
+                            "Ajouter à la revue comme brouillon privé sur GitLab"
+                        },
                     )
                 })
             })
@@ -356,24 +370,27 @@ impl DiagnosticBlock {
 
         let max_width = bcx.em_width * 120.;
 
-        let (background_color, border_color) = match self.severity {
-            _ if self
-                .review
-                .as_ref()
-                .is_some_and(|r| r.modified || r.in_review) =>
-            {
-                (status_colors.info.opacity(0.10), status_colors.info)
+        let (background_color, border_color) = if let Some(review) = &self.review {
+            let color = if review.published {
+                status_colors.success
+            } else if review.gitlab_draft || (review.github && review.in_review) {
+                status_colors.info
+            } else {
+                status_colors.warning
+            };
+            (color.opacity(0.12), color)
+        } else {
+            match self.severity {
+                DiagnosticSeverity::ERROR => (status_colors.error_background, status_colors.error),
+                DiagnosticSeverity::WARNING => {
+                    (status_colors.warning_background, status_colors.warning)
+                }
+                DiagnosticSeverity::INFORMATION => {
+                    (status_colors.info_background, status_colors.info)
+                }
+                DiagnosticSeverity::HINT => (status_colors.hint_background, status_colors.hint),
+                _ => (status_colors.ignored_background, status_colors.ignored),
             }
-            _ if self.review.as_ref().is_some_and(|r| r.published) => {
-                (status_colors.success.opacity(0.10), status_colors.success)
-            }
-            DiagnosticSeverity::ERROR => (status_colors.error_background, status_colors.error),
-            DiagnosticSeverity::WARNING => {
-                (status_colors.warning_background, status_colors.warning)
-            }
-            DiagnosticSeverity::INFORMATION => (status_colors.info_background, status_colors.info),
-            DiagnosticSeverity::HINT => (status_colors.hint_background, status_colors.hint),
-            _ => (status_colors.ignored_background, status_colors.ignored),
         };
         let settings = ThemeSettings::get_global(cx);
         let editor_line_height = (settings.line_height() * settings.buffer_font_size(cx)).round();

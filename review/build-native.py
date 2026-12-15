@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build a native macOS or Windows editor, CLI and library launcher."""
 
+import argparse
 import os
 from pathlib import Path
 import platform
@@ -16,13 +17,23 @@ def run(*args):
     subprocess.run(args, check=True)
 
 
-def build():
+def build(macos_arch=None):
     os.chdir(ROOT)
     windows = sys.platform == "win32"
     if not windows and sys.platform != "darwin":
         raise SystemExit("Use ./review/build on Linux.")
+    if windows and macos_arch:
+        raise SystemExit("--macos-arch requires macOS and the Apple SDK.")
     target = Path(os.environ.get("CARGO_TARGET_DIR", "target"))
-    binaries = target / "debug"
+    host = "aarch64" if platform.machine() == "arm64" else platform.machine()
+    target_flags = []
+    binaries = target
+    if macos_arch and macos_arch != host:
+        triple = f"{macos_arch}-apple-darwin"
+        run("rustup", "target", "add", triple)
+        target_flags = ["--target", triple]
+        binaries /= triple
+    binaries /= "debug"
     binaries.mkdir(parents=True, exist_ok=True)
     version = re.search(r'^version = "([^"]+)"', Path("crates/zed/Cargo.toml").read_text(), re.M)
     if not version:
@@ -46,7 +57,7 @@ def build():
             ["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
         os.environ["MACOSX_DEPLOYMENT_TARGET"] = "12.0"
         os.environ.setdefault("CXXFLAGS", "-stdlib=libc++")
-        run(*launcher, "-o", binaries / "zed-review")
+        run(*launcher, *target_flags, "-o", binaries / "zed-review")
 
     options = []
     for package in ("cranelift-codegen", "wasmtime", "wasmtime-environ",
@@ -56,12 +67,15 @@ def build():
         # Runtime shaders avoid requiring the optional Metal toolchain in Xcode.
         features = ["--features", "gpui_platform/runtime_shaders"] if (
             program == "zed" and not windows) else []
-        run("cargo", "build", "--locked", "--package", program, "--bin", program,
+        run("cargo", "build", "--locked", *target_flags, "--package", program, "--bin", program,
             *features, *options)
     script = "review/windows/package.py" if windows else "review/macos/package"
-    print(f"Packaging for {platform.machine()}", flush=True)
+    print(f"Packaging for {macos_arch or host}", flush=True)
     run(sys.executable, script, "--bin-dir", binaries, "--output", target)
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--macos-arch", choices=("aarch64", "x86_64"),
+                        help="Target architecture on macOS (default: native)")
+    build(**vars(parser.parse_args()))
