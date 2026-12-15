@@ -22,6 +22,8 @@ Use the [installation guide](../.github/README.md#get-started) for the download 
 
 Zed Review opens on **Revues récentes** without contacting GitLab or GitHub. **Rouvrir** reopens the saved revision. To get the latest revision, click **GitLab** or **GitHub** and select a repository and a row. The **Revues** button in the editor opens the browser on the current repository when available. You can also run `zed-review --browse`.
 
+Close the last editor window to return to **Revues récentes** with your saved drafts. On macOS, use the red close button or **⌘⇧W**. Clicking the Dock icon brings a minimized window back. **⌘Q** quits the app. If you prefer to exit when closing the last window, set `"on_last_window_closed": "quit_app"` in the Zed Review profile.
+
 - Sign in with `glab auth login` or `gh auth login`. For a self-managed GitLab server, sign in with `glab auth login --hostname gitlab.example` and paste its HTTPS address in the top field. **Tous les projets** lists accessible merge requests across that server.
 - The repository picker hides forks identified by GitLab or GitHub. Reviews sent from a fork to the original repository still appear there. To open a fork itself, paste its URL.
 - Paste a repository URL to browse a project outside your membership list. A direct MR or PR link opens the review immediately. From a single project, type a number such as `!123` or `#42` into the search field and press Enter to open it.

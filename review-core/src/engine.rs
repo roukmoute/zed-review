@@ -167,7 +167,14 @@ pub(crate) fn acquire_review(folder: &Path) -> Result<File> {
             && dunce::canonicalize(folder)? == folder,
         "Répertoire de revue invalide."
     );
-    let path = folder.join("operation.lock");
+    open_lock(folder, "operation.lock", |file| {
+        file.try_lock()
+            .context("Une opération est déjà en cours sur cette revue.")
+    })
+}
+
+fn open_lock(folder: &Path, name: &str, lock: impl FnOnce(&File) -> Result<()>) -> Result<File> {
+    let path = folder.join(name);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -178,8 +185,7 @@ pub(crate) fn acquire_review(folder: &Path) -> Result<File> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = options.open(&path)?;
-    file.try_lock()
-        .context("Une opération est déjà en cours sur cette revue.")?;
+    lock(&file)?;
     #[cfg(unix)]
     let valid = {
         let locked = file.metadata()?;
@@ -193,6 +199,29 @@ pub(crate) fn acquire_review(folder: &Path) -> Result<File> {
     let valid = ordinary_file(&file)? && regular_under(folder, &path);
     ensure!(valid, "Verrou de revue invalide.");
     Ok(file)
+}
+
+// Each macOS editor and the picker have their own process. A shared lock
+// counts them without keeping a list of PIDs that can go stale after a crash.
+pub struct ReviewWindow(File);
+
+impl ReviewWindow {
+    pub fn register() -> Result<Self> {
+        Self::in_directory(&data_dir()?)
+    }
+
+    fn in_directory(data: &Path) -> Result<Self> {
+        open_lock(data, "windows.lock", |file| Ok(file.try_lock_shared()?)).map(Self)
+    }
+
+    pub fn return_if_last(self, open_library: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.0.unlock()?;
+        match self.0.try_lock() {
+            Ok(()) => open_library(),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
 }
 
 pub(crate) fn load_review(folder: &Path) -> Result<Session> {
@@ -275,4 +304,45 @@ pub(crate) fn create_session(
         write_atomic(&folder.join("review.json"), &serde_json::to_vec(&session)?)?;
     }
     Ok(folder)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_editor_returns_to_recent_reviews() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let data = dunce::canonicalize(data.path())?;
+        let first = ReviewWindow::in_directory(&data)?;
+        let second = ReviewWindow::in_directory(&data)?;
+        first.return_if_last(|| anyhow::bail!("another editor is open"))?;
+        let mut opened = false;
+        second.return_if_last(|| {
+            opened = true;
+            Ok(())
+        })?;
+        assert!(opened);
+        Ok(())
+    }
+
+    #[test]
+    fn existing_picker_suppresses_return_and_quit_releases_its_lock() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let data = dunce::canonicalize(data.path())?;
+        let picker = ReviewWindow::in_directory(&data)?;
+        let editor = ReviewWindow::in_directory(&data)?;
+        editor.return_if_last(|| anyhow::bail!("duplicate picker"))?;
+        drop(picker);
+        let editor = ReviewWindow::in_directory(&data)?;
+        let failed = editor.return_if_last(|| anyhow::bail!("launch failed"));
+        assert!(failed.is_err());
+        let mut retried = false;
+        ReviewWindow::in_directory(&data)?.return_if_last(|| {
+            retried = true;
+            Ok(())
+        })?;
+        assert!(retried);
+        Ok(())
+    }
 }

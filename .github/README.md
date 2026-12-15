@@ -75,7 +75,7 @@ By default a local review compares HEAD with its first parent. An independent ch
 
 1. Hover over the left margin and click **+**, drag it across several lines, or select code and click **+** on the selection.
 2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** (**Cmd+S** on macOS) saves according to the review checkbox. Click the pencil on a card to edit it.
-3. Reopen the library and choose **Copier en Markdown** to copy the review. The command line also supports `--list`, `--open ID` and `--export ID`.
+3. Close the last editor window to return to **Revues récentes**. Choose **Rouvrir** to resume a review or **Copier en Markdown** to copy it. The command line also supports `--list`, `--open ID` and `--export ID`.
 4. On a GitHub PR or GitLab MR, leave **Démarrer une revue** or **Ajouter à la revue** checked and save a comment on the diff. The amber **Brouillon local** turns blue (**Brouillon GitHub** or **Brouillon GitLab**) when the service confirms the private save. Click the square plus on an imported or local comment to send it privately. The square minus removes its private copy from the service and keeps it locally.
 5. **Terminer la revue…** saves the current draft and opens the same chooser as **Envoyer la revue…** in the toolbar. Included drafts are already checked. Choose **Commenter**, **Approuver** or **Demander des modifications**. Only the final send button publishes this selection. Cancel to continue later.
 

@@ -25,7 +25,8 @@ pub mod rust_analyzer_ext;
 mod semantic_tokens;
 mod zed_review;
 pub use zed_review::{
-    browse_zed_reviews, can_browse_zed_reviews, capture_zed_review_launcher, register_zed_review,
+    browse_zed_reviews, can_browse_zed_reviews, capture_zed_review_launcher,
+    open_zed_review_library, register_zed_review,
 };
 pub mod vue_language_server_ext;
 

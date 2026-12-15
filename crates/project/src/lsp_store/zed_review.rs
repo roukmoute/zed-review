@@ -79,7 +79,7 @@ pub fn can_browse_zed_reviews() -> bool {
     })
 }
 
-pub async fn browse_zed_reviews(root: Option<Arc<Path>>) -> Result<()> {
+fn review_command() -> Result<command::Command> {
     let adapter = ADAPTER
         .as_ref()
         .context("Lanceur Zed Review introuvable.")?;
@@ -90,9 +90,27 @@ pub async fn browse_zed_reviews(root: Option<Arc<Path>>) -> Result<()> {
         .stdin(command::Stdio::null())
         .stdout(command::Stdio::null())
         .stderr(command::Stdio::null())
-        .args(["--review", "--browse"]);
+        .arg("--review");
+    Ok(command)
+}
+
+pub fn open_zed_review_library() -> Result<()> {
+    // The editor exits as soon as the last window closes. The picker must
+    // outlive it and start on local recents without contacting a provider.
+    review_command()?
+        .kill_on_drop(false)
+        .spawn()
+        .context("Impossible de rouvrir les revues récentes.")?;
+    Ok(())
+}
+
+pub async fn browse_zed_reviews(root: Option<Arc<Path>>) -> Result<()> {
+    let mut command = review_command()?;
+    command.arg("--browse");
     if let Some(root) = root
-        && adapter.accepts(&root)
+        && ADAPTER
+            .as_ref()
+            .is_some_and(|adapter| adapter.accepts(&root))
         && let Some(id) = root.parent().and_then(Path::file_name)
     {
         command.arg(id);

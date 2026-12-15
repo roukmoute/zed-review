@@ -329,7 +329,40 @@ pub fn init(cx: &mut App) {
     });
 }
 
+struct ReviewSession(Option<zed_review_core::ReviewWindow>);
+
+impl gpui::Global for ReviewSession {}
+
+pub(crate) fn return_to_review_library(cx: &mut App) {
+    // A Dock event can arrive before the first workspace is ready, or
+    // while macOS is processing the asynchronous quit after window close.
+    if !cx.windows().is_empty() || !cx.has_global::<ReviewSession>() {
+        return;
+    }
+
+    let open = project::lsp_store::open_zed_review_library;
+    let result = match cx.remove_global::<ReviewSession>().0 {
+        Some(window) => window.return_if_last(open),
+        None => open(),
+    };
+    if result.log_err().is_some() {
+        cx.quit();
+    } else {
+        // Keep the Dock action available for a retry if spawning failed.
+        cx.set_global(ReviewSession(
+            zed_review_core::ReviewWindow::register().log_err(),
+        ));
+    }
+}
+
 fn bind_on_window_closed(cx: &mut App) -> Option<gpui::Subscription> {
+    if project::lsp_store::can_browse_zed_reviews()
+        && !WorkspaceSettings::get_global(cx)
+            .on_last_window_closed
+            .is_quit_app()
+    {
+        return Some(cx.on_window_closed(|cx, _| return_to_review_library(cx)));
+    }
     #[cfg(target_os = "macos")]
     {
         WorkspaceSettings::get_global(cx)
@@ -441,6 +474,12 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
         let Some(window) = window else {
             return;
         };
+
+        if project::lsp_store::can_browse_zed_reviews() && !cx.has_global::<ReviewSession>() {
+            cx.set_global(ReviewSession(
+                zed_review_core::ReviewWindow::register().log_err(),
+            ));
+        }
 
         #[cfg(feature = "track-project-leak")]
         {

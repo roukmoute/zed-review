@@ -29,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 pub use editor::run_editor;
+pub use engine::ReviewWindow;
 pub use lsp::serve;
 
 const STORE: &str = "zed.json";

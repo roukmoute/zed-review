@@ -490,6 +490,16 @@ fn main() {
         }
     });
     app.on_reopen(move |cx| {
+        if project::lsp_store::can_browse_zed_reviews() {
+            if let Some(window) = cx.windows().into_iter().next() {
+                window
+                    .update(cx, |_, window, _| window.activate_window())
+                    .log_err();
+            } else {
+                zed::return_to_review_library(cx);
+            }
+            return;
+        }
         if let Some(app_state) = AppState::try_global(cx) {
             cx.spawn({
                 async move |cx| {

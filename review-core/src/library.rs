@@ -64,6 +64,9 @@ pub(crate) enum Start {
 }
 
 pub(crate) fn show(start: Start) -> Result<()> {
+    let _window = crate::ReviewWindow::register().inspect_err(|error| {
+        eprintln!("Zed Review · Suivi des fenêtres indisponible. {error:#}");
+    });
     eframe::run_native(
         "Zed Review",
         eframe::NativeOptions {
