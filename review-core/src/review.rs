@@ -74,6 +74,8 @@ struct Handoff {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     gitlab_drafts: BTreeMap<String, gitlab::DraftNote>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    github_drafts: BTreeMap<String, github::DraftNote>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     draft_creations: BTreeMap<String, private_drafts::Creation>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     missing_drafts: BTreeSet<String>,
@@ -292,16 +294,25 @@ impl Draft {
             Some(None) => "Envoi incertain, vérifier sur la plateforme",
             None if self.target.is_none() => "Ancre ou fil introuvable, lecture seule",
             None if link.missing_drafts.contains(&self.id) => {
-                "Brouillon local · Introuvable sur GitLab"
+                if link.github_drafts.contains_key(&self.id) {
+                    "Brouillon local · Introuvable sur GitHub"
+                } else {
+                    "Brouillon local · Introuvable sur GitLab"
+                }
             }
             None if link.draft_creations.contains_key(&self.id) => {
                 "Brouillon local · Synchronisation à vérifier"
             }
-            None => match link.gitlab_drafts.get(&self.id) {
-                Some(remote) if remote.body == self.body => "Brouillon GitLab",
-                Some(_) => "Brouillon GitLab · Modifications locales",
-                None if link.pending.contains(&self.id) => "Brouillon local · Dans la revue",
-                None => "Brouillon local",
+            None => match (
+                link.gitlab_drafts.get(&self.id),
+                link.github_drafts.get(&self.id),
+            ) {
+                (Some(remote), _) if remote.body == self.body => "Brouillon GitLab",
+                (Some(_), _) => "Brouillon GitLab · Modifications locales",
+                (_, Some(remote)) if remote.body == self.body => "Brouillon GitHub",
+                (_, Some(_)) => "Brouillon GitHub · Modifications locales",
+                _ if link.pending.contains(&self.id) => "Brouillon local · Dans la revue",
+                _ => "Brouillon local",
             },
         }
     }
@@ -531,7 +542,7 @@ impl Review {
     }
 
     fn set_pending(&mut self, draft: &Draft, included: bool) -> Result<bool> {
-        // The private note joins or leaves the selection only after GitLab confirms.
+        // Change the selection only after the remote operation is confirmed.
         if self.needs_sync(draft, included) {
             return Ok(false);
         }
@@ -771,15 +782,21 @@ impl Review {
             "Brouillon déjà envoyé ou indisponible."
         );
         ensure!(
-            !current.in_review(&latest)
-                || (from_editor
-                    && provider == Provider::GitLab
-                    && current.link.gitlab_drafts.contains_key(&latest.id)),
+            !current.in_review(&latest) || (from_editor && current.has_private_note(&latest)),
             "Ce brouillon fait partie de la revue. Utilise « Envoyer la revue… »."
         );
         latest.check_editor(provider)?;
         let destination = current.destination(None)?;
-        current.publish_draft(&latest, &destination)?;
+        if provider == Provider::GitHub && current.has_private_note(&latest) {
+            current.submit_pending(
+                &destination,
+                std::slice::from_ref(&latest),
+                Decision::Comment,
+                None,
+            )?;
+        } else {
+            current.publish_draft(&latest, &destination)?;
+        }
         Ok(format!("Commentaire publié sur {}.", provider.name()))
     }
 
@@ -812,6 +829,7 @@ impl Review {
 
     fn record_publication(&mut self, draft: &Draft, receipt: String, note_id: Option<u64>) {
         self.link.gitlab_drafts.remove(&draft.id);
+        self.link.github_drafts.remove(&draft.id);
         self.link.missing_drafts.remove(&draft.id);
         self.link.draft_creations.remove(&draft.id);
         self.link.pending.remove(&draft.id);
@@ -831,7 +849,7 @@ impl Review {
         );
         let provider = self.remote()?;
         draft.check_editor(provider)?;
-        let private = self.private_for_submission(draft)?;
+        let private = self.gitlab_for_submission(draft)?;
         let before = || {
             check_checkout(&self.folder.join("checkout"), &self.head)?;
             draft.check_editor(provider)?;

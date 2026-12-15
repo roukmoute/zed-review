@@ -60,6 +60,21 @@ def server(binary, folder, env):
             proc.wait()
 
 
+def execute_toggle(send, read, command, request_id):
+    send("workspace/executeCommand", command, request_id)
+    acknowledged = False
+    refreshed = None
+    while not acknowledged or refreshed is None:
+        message = read()
+        if message.get("id") == request_id:
+            acknowledged = True
+        if message.get("method") == "textDocument/publishDiagnostics":
+            refreshed = message["params"]["diagnostics"]
+        if message.get("method") == "window/showMessage":
+            assert message["params"]["type"] != 1, message
+    return refreshed
+
+
 def set_pending(binary, folder, env, include):
     with server(binary, folder, env) as (send, read, commands):
         toggle = "zed-review.togglePending"
@@ -68,14 +83,14 @@ def set_pending(binary, folder, env, include):
         card = diagnostic["data"]
         assert card["inReview"] == (not include)
         assert card["available"] == include
-        gitlab = card["provider"] == "GitLab"
-        assert card["gitlabDraft"] == (gitlab and not include)
+        assert card["supportsPrivate"] and card["remoteDraft"] == (not include)
         keys = [card["runId"], card["draftId"]]
         send("textDocument/codeAction", {
             "textDocument": {"uri": (folder / "checkout/invoice.js").as_uri()},
             "range": diagnostic["range"], "context": {"diagnostics": []}}, 2)
         actions = {a["command"]["command"]: a["command"] for a in read()["result"]}
         assert actions[toggle]["arguments"] == [*keys, include]
+        assert card["provider"] in actions[toggle]["title"]
         assert ("zed-review.publish" in actions) == include
         assert "zed-review.submit" in actions
 
@@ -92,21 +107,39 @@ def set_pending(binary, folder, env, include):
                     assert message["params"]["type"] == 1, message
                     rejected = True
 
-        send("workspace/executeCommand", actions[toggle], 4)
-        while True:
-            message = read()
-            if message.get("method") == "textDocument/publishDiagnostics":
-                updated = message["params"]["diagnostics"][0]["data"]
-                assert updated["inReview"] == include
-                assert updated["available"] == (not include)
-                assert updated["gitlabDraft"] == (gitlab and include)
-                assert updated["editable"] and not updated["published"]
-                break
-            if message.get("method") == "window/showMessage":
-                assert message["params"]["type"] != 1, message
+        updated = execute_toggle(send, read, actions[toggle], 4)[0]["data"]
+        assert updated["inReview"] == include
+        assert updated["available"] == (not include)
+        assert updated["supportsPrivate"] and updated["remoteDraft"] == include
+        assert updated["editable"] and not updated["published"]
         state = json.loads((folder / "zed.json").read_text())
         assert state.get("pending", []) == ([card["draftId"]] if include else [])
         assert not state["receipts"]
+
+
+def save_markdown(send, folder, card, text):
+    editor = folder / (card["draftId"] + ".md")
+    editor.write_text(text + "\n")
+    document = {"uri": editor.as_uri()}
+    send("textDocument/didOpen", {"textDocument": dict(document, text=editor.read_text())})
+    send("textDocument/didSave", {"textDocument": document})
+
+
+def edit_private(binary, folder, env, corrected):
+    with server(binary, folder, env) as (send, read, _):
+        card = read()["params"]["diagnostics"][0]["data"]
+        assert card["remoteDraft"] and card["inReview"] and not card["published"]
+        save_markdown(send, folder, card, corrected)
+        # Until the provider confirms the edit only the local text is current.
+        while True:
+            message = read()
+            if message.get("method") == "window/showMessage":
+                assert message["params"]["type"] != 1, message
+            if message.get("method") == "textDocument/publishDiagnostics":
+                edited = message["params"]["diagnostics"][0]
+                assert edited["data"]["inReview"] and not edited["data"]["published"]
+                if edited["data"]["remoteDraft"] and corrected in edited["message"]["value"]:
+                    break
 
 
 def exercise(binary, home):
@@ -241,24 +274,7 @@ else:
     assert run("--prepare-only", "--import", payload) == str(imported)
 
     corrected = "Vérifie aussi le montant négatif."
-    with server(binary, imported, env) as (send, read, _):
-        card = read()["params"]["diagnostics"][0]["data"]
-        assert card["gitlabDraft"] and card["inReview"] and not card["published"]
-        editor = imported / (card["draftId"] + ".md")
-        editor.write_text(corrected + "\n")
-        document = {"uri": editor.as_uri()}
-        send("textDocument/didOpen", {"textDocument": dict(document, text=editor.read_text())})
-        send("textDocument/didSave", {"textDocument": document})
-        # Until GitLab confirms the edit only the local text is current.
-        while True:
-            message = read()
-            if message.get("method") == "window/showMessage":
-                assert message["params"]["type"] != 1, message
-            if message.get("method") == "textDocument/publishDiagnostics":
-                edited = message["params"]["diagnostics"][0]
-                assert edited["data"]["inReview"] and not edited["data"]["published"]
-                if edited["data"]["gitlabDraft"] and corrected in edited["message"]["value"]:
-                    break
+    edit_private(binary, imported, env, corrected)
     updated = ["PUT", "/draft_notes/41", {"note": corrected, "position": position}]
     assert writes() == [created, updated]
     assert json.loads(store.read_text())["41"]["note"] == corrected
@@ -270,7 +286,7 @@ else:
     with server(binary, imported, env) as (send, read, commands):
         assert "zed-review.submit" in commands
         data = read()["params"]["diagnostics"][0]["data"]
-        assert data["available"] and not data["published"] and not data["gitlabDraft"]
+        assert data["available"] and not data["published"] and not data["remoteDraft"]
         send("workspace/executeCommand", {"command": "zed-review.publish",
              "arguments": [data["runId"], data["draftId"], False]}, 3)
         seen = False

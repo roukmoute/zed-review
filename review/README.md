@@ -36,19 +36,19 @@ On Linux and macOS, if the SSH server rejects the key, Zed Review checks for a d
 
 ## Prepare a review on GitHub or GitLab
 
-In a GitLab merge request, **Démarrer une revue** and **Ajouter à la revue** save a [private draft note](https://docs.gitlab.com/api/draft_notes/) to the MR starting in 0.5.0. Only the signed-in author can see its text until publication. GitLab may show that a review has started. Use the same account in `glab` and your browser.
+Leave **Démarrer une revue** or **Ajouter à la revue** checked when saving a comment on the diff. GitHub stores these comments in your [pending review](https://docs.github.com/en/rest/pulls/reviews#submit-a-review-for-a-pull-request) starting in 0.6.0. GitLab stores [private draft notes](https://docs.gitlab.com/api/draft_notes/) starting in 0.5.0. Only the signed-in author can see the text until publication. Use the same account in `gh` or `glab` and your browser.
 
-- **Amber — Brouillon local.** Uncheck the review option and save to keep a comment on this device. Imported drafts and selections from earlier versions stay local until you explicitly include or save them with the checkbox selected. Local Git and GitHub reviews keep drafts on this device.
-- **Blue — Brouillon GitLab.** Leave the checkbox selected and save, or use the square plus on an existing card. Saving edits updates the same private note. The square minus, or unchecking and saving, removes that private note from GitLab while retaining the text locally. Local changes that have yet to sync appear in amber.
-- **Green — Publié.** **Publier sur GitLab** sends a single comment immediately. To send several, click **Terminer la revue…** or **Envoyer la revue…**, check the comments you want and choose a decision. Only the final send button publishes this selection. Unchecked private drafts remain in the MR. Published cards remain editable.
+- **Amber — Brouillon local.** Uncheck the review option and save to keep a comment on this device. Existing drafts from older versions and imported comments stay local until you explicitly include or send them.
+- **Blue — Brouillon GitHub or Brouillon GitLab.** Leave the checkbox selected and save, or use the square plus on an existing card. Saving edits updates the same private comment. The square minus, or unchecking and saving, removes that private comment from the service while retaining the text locally. Changes awaiting sync appear in amber.
+- **Green — Publié.** **Publier sur GitHub** and **Publier sur GitLab** send a single comment immediately when available. For a review, click **Terminer la revue…** or **Envoyer la revue…**, check the comments you want and choose a decision. Only the final send button publishes this selection. Published cards remain editable.
 
-Cancelling the chooser keeps the drafts. If GitLab refuses a save, check the error and your permissions. If a response was lost, verify the draft on GitLab before retrying. Zed Review checks the account, MR revision and draft before sending. It never submits all the account’s pending notes at once.
+Cancelling the chooser keeps the drafts. If a save fails, check your permissions and the review in your browser. The editor keeps the text locally. **Rouvrir** in recent reviews uses the local snapshot. To refresh private drafts linked to this snapshot, open the PR or MR from its provider tab or paste its URL. A new revision has a separate selection.
 
-**Rouvrir** in recent reviews uses the local snapshot. To refresh private drafts linked to this snapshot, open the MR again from the GitLab tab or paste its URL. Drafts created independently on the website stay separate. A new revision has a separate selection.
+GitLab may show that a review has started. Unchecked private drafts remain in the MR when you send your selection. GitHub sends all pending comments together.
 
 ## Send a GitHub review
 
-Sign in with GitHub CLI using `gh auth login --hostname github.com`. Check the active account with `gh auth status`. Open the URL of an open pull request, for example `zed-review https://github.com/owner/project/pull/42`. You can reopen a GitHub review from 0.1.0 without losing its drafts. Saving, opening or importing a review never sends anything.
+Sign in with GitHub CLI using `gh auth login --hostname github.com`. Check the active account with `gh auth status`. Open the URL of an open pull request, for example `zed-review https://github.com/owner/project/pull/42`. You can reopen a GitHub review from 0.1.0 without losing its drafts. Opening or importing a review never uploads your local drafts.
 
 - **Commenter** sends only the checked drafts and any general message. At least one is required. This leaves your approval status unchanged.
 - **Approuver** allows a decision with or without comments or a general message.
@@ -56,7 +56,9 @@ Sign in with GitHub CLI using `gh auth login --hostname github.com`. Check the a
 
 Use the right side of a single diff hunk for an inline comment or a multi-line suggestion. If GitHub omits a patch or the selected range is outside the diff, the draft stays local. Use the general message for feedback about other lines. Zed Review checks the account and both revisions before sending. If the branch changes, open the URL again to review the new revision.
 
-Each selected draft is sent separately. The general message and decision go together in a final [GitHub review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request). A failed comment stops the remaining sends and the decision. A confirmed rejection lets you retry. If the outcome is unknown, check the pull request before taking further action. To edit a published general message, open the code actions on the first line of a source file.
+**GitHub sends all comments in a pending review together.** To leave one out, use **−** on its card first. Zed Review checks the account, review, revision, full list of comments and text before submitting. If the pending review contains an extra comment or an existing summary from the website, submission stops. Check the pending review on GitHub. A private comment created elsewhere stays separate from your local cards.
+
+The decision and optional final message go with the pending review. GitHub has one review summary, so independent general comments and the final message stay local until you send. Selected general comments are sent separately. If there are no linked drafts, individual publications and the [GitHub review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request) use the existing direct workflow. A failed comment stops the remaining sends and the decision. A confirmed rejection lets you retry. If the outcome is unknown, check the pull request before taking further action. To edit a published general message, open the code actions on the first line of a source file.
 
 ## Import drafts
 

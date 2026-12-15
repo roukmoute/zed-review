@@ -43,11 +43,12 @@ impl Review {
         format!("decision-{}", self.head)
     }
 
-    fn finish_review(
+    pub(super) fn finish_review(
         &mut self,
         destination: &Destination,
         decision: Decision,
         summary: Option<&Draft>,
+        pending: Option<github::submission::Submission<'_>>,
     ) -> Result<()> {
         ensure!(
             Self::load(&self.folder)?.version()? == self.version()?,
@@ -61,10 +62,16 @@ impl Review {
         let key = self.decision_key();
         let previous = self.link.receipts.get(&key).cloned();
         let mut attempted = false;
-        // GitHub submits the message and decision as one review. Record
-        // both together so a lost response cannot cause either to be resent.
+        // GitHub submits the selected threads, message and decision in one
+        // request. Journal them together to prevent a retry on response loss.
         let before = || {
             check_checkout(&self.folder.join("checkout"), &self.head)?;
+            if let Some(submission) = &pending {
+                for (draft, _) in &submission.comments {
+                    draft.check_editor(Provider::GitHub)?;
+                    self.link.receipts.insert(draft.id.clone(), None);
+                }
+            }
             if receipt.is_some() {
                 self.link.receipts.insert(key.clone(), None);
             }
@@ -80,12 +87,22 @@ impl Review {
                 gitlab::decide(&self.url, &self.base, &self.head, decision, before).map(|()| None)
             }
             Destination::GitHub(pull) => pull
-                .review(decision, summary.map(|draft| draft.body.as_str()), before)
+                .review(
+                    decision,
+                    summary.map(|draft| draft.body.as_str()),
+                    pending.as_ref().map(|submission| submission.id),
+                    before,
+                )
                 .map(Some),
         };
         if attempted {
             match &result {
                 Ok(note) => {
+                    if let Some(submission) = &pending {
+                        for (draft, id) in &submission.comments {
+                            self.record_publication(draft, id.to_string(), Some(*id));
+                        }
+                    }
                     if let Some(value) = receipt {
                         self.link.receipts.insert(key, Some(value.into()));
                     }
@@ -94,6 +111,11 @@ impl Review {
                     }
                 }
                 Err(error) if gitlab::rejected(error) || github::rejected(error) => {
+                    if let Some(submission) = &pending {
+                        for (draft, _) in &submission.comments {
+                            self.link.receipts.remove(&draft.id);
+                        }
+                    }
                     if receipt.is_some() {
                         if let Some(old) = previous {
                             self.link.receipts.insert(key, old);
@@ -210,27 +232,30 @@ impl Batch {
             }
             _ => (self.drafts.as_slice(), None),
         };
-        for (sent, draft) in comments.iter().enumerate() {
-            review.publish_draft(draft, &destination).with_context(|| format!(
+        if provider == Provider::GitHub && review.has_pending_github_review() {
+            review.submit_pending(&destination, comments, self.decision, summary)?;
+        } else {
+            for (sent, draft) in comments.iter().enumerate() {
+                review.publish_draft(draft, &destination).with_context(|| format!(
                 "Envoi interrompu après {sent} sur {}. Vérifie « {} » sur {name}. Aucune décision envoyée.",
                 comments.len(), draft.destination))?;
-        }
-        if self.decision != Decision::Comment || summary.is_some() {
-            review
-                .finish_review(&destination, self.decision, summary)
-                .with_context(|| {
-                    format!(
-                        "{} sur {name}. Envoi final non confirmé. Vérifie la revue en ligne.",
-                        count(comments.len())
-                    )
-                })?;
+            }
+            if self.decision != Decision::Comment || summary.is_some() {
+                review
+                    .finish_review(&destination, self.decision, summary, None)
+                    .with_context(|| {
+                        format!(
+                            "{} sur {name}. Envoi final non confirmé. Vérifie la revue en ligne.",
+                            count(comments.len())
+                        )
+                    })?;
+            }
         }
         // Unchecked private notes still belong to the review on GitLab.
         let count_before = review.link.pending.len();
-        review
-            .link
-            .pending
-            .retain(|id| review.link.gitlab_drafts.contains_key(id));
+        review.link.pending.retain(|id| {
+            review.link.gitlab_drafts.contains_key(id) || review.link.github_drafts.contains_key(id)
+        });
         if review.link.pending.len() != count_before {
             review.link.save(folder).context(
                 "Envoi confirmé. Impossible de réinitialiser la sélection des brouillons.",
@@ -261,12 +286,23 @@ mod tests {
 
     fn check_manual_drafts(folder: &Path) -> Result<()> {
         let review = Review::load(folder)?;
+        fs::write(
+            "pr.json",
+            serde_json::to_vec(&json!({
+                "html_url":review.url, "number":41, "user":{"id":8}, "state":"open",
+                "base":{"sha":review.base}, "head":{"sha":review.head}
+            }))?,
+        )?;
         let first = review.new_draft("invoice.js", 5, 6)?;
         let separate = review.new_draft("invoice.js", 5, 6)?;
         Review::save_new(folder, &first, "First comment", true)?;
         Review::save_new(folder, &separate, "Separate comment", false)?;
+        let saved = Review::load(folder)?;
+        assert_eq!(saved.pending_count(), 0);
+        Review::sync_private(folder, saved.latest_draft(&first)?, true)?;
         let review = Review::load(folder)?;
         let draft = review.latest_draft(&first)?;
+        assert!(review.remote_draft(draft));
         assert_eq!(review.pending_count(), 1);
         assert!(review.in_review(draft));
         assert!(!review.in_review(review.latest_draft(&separate)?));
@@ -282,7 +318,11 @@ mod tests {
         let edited = review.latest_draft(&first)?;
         assert!(review.in_review(edited));
         assert_eq!(edited.body, "Edited in Markdown");
+        assert!(!review.remote_draft(edited));
+        Review::sync_private(folder, edited, true)?;
+        assert!(Review::load(folder)?.remote_draft(edited));
         Review::save_dialog(folder, edited, &edited.body, false)?;
+        Review::sync_private(folder, edited, false)?;
         let review = Review::load(folder)?;
         assert_eq!(review.pending_count(), 0);
         assert_eq!(review.latest_draft(&first)?.body, "Edited in Markdown");
@@ -299,6 +339,12 @@ mod tests {
             let root = home.path().canonicalize()?;
             let client = root.join(cli);
             fs::write(&client, fixture)?;
+            if cli == "gh" {
+                fs::write(
+                    root.join("github_graphql.py"),
+                    include_bytes!("../../review/tests/github_graphql.py"),
+                )?;
+            }
             fs::set_permissions(client, fs::Permissions::from_mode(0o700))?;
             std::os::unix::fs::symlink("/usr/bin/git", root.join("git"))?;
             let status = Command::new(env::current_exe()?)
@@ -360,7 +406,7 @@ mod tests {
         fs::write("lost-response", "")?;
         assert!(Review::sync_private(&folder, first, true).is_err());
         fs::remove_file("lost-response")?;
-        assert!(!Review::load(&folder)?.gitlab_draft(first));
+        assert!(!Review::load(&folder)?.remote_draft(first));
         Review::save_dialog(&folder, first, "revised", true)?;
         let reloaded = Review::load(&folder)?;
         let revised = reloaded.latest_draft(first)?;
@@ -369,7 +415,7 @@ mod tests {
         assert!(Review::sync_private(&folder, other, true).is_err());
         fs::remove_file("reject")?;
         let current = Review::load(&folder)?;
-        assert!(current.gitlab_draft(revised));
+        assert!(current.remote_draft(revised));
         assert!(current.link.draft_creations.is_empty());
         assert!(!current.in_review(other));
         assert_eq!(current.latest_draft(other)?.body, other.body);
@@ -396,7 +442,7 @@ mod tests {
         let sent = current.latest_draft(first)?;
         assert!(sent.published.is_some() && current.editable(sent));
         assert_eq!(current.link.note_ids[&first.id], 101);
-        assert!(current.gitlab_draft(current.latest_draft(other)?));
+        assert!(current.remote_draft(current.latest_draft(other)?));
         assert!(current.in_review(other));
         let remote = read_remote()?;
         assert_eq!(remote["threads"][0]["notes"][0]["body"], revised.body);
@@ -411,6 +457,135 @@ mod tests {
                 "PUT /draft_notes/1/publish"
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn github_pending_batch() -> Result<()> {
+        if run_isolated(
+            "batch::tests::github_pending_batch",
+            "gh",
+            include_bytes!("../../review/tests/review_gh.py"),
+        )? {
+            return Ok(());
+        }
+        let demo = launcher::demo()?;
+        let session = engine::load_review(&demo)?;
+        let url = "https://github.com/acme/demo/pull/42";
+        let folder = source::import(
+            &demo.join("checkout"),
+            None,
+            Some(url),
+            &session.base,
+            &session.head,
+        )?;
+        fs::write(
+            "pr.json",
+            serde_json::to_vec(&json!({
+                "html_url":url, "number":42, "user":{"id":8}, "state":"open",
+                "base":{"sha":session.base}, "head":{"sha":session.head}
+            }))?,
+        )?;
+        let save = |line, body: &str, include| -> Result<Draft> {
+            let draft = Review::load(&folder)?.new_draft("invoice.js", line, 6)?;
+            Review::save_new(&folder, &draft, body, include)?;
+            let saved = Review::load(&folder)?.latest_draft(&draft)?.clone();
+            if include {
+                Review::sync_private(&folder, &saved, true)?;
+            }
+            Ok(saved)
+        };
+        let first = save(5, "Multiline", true)?;
+        let other = save(6, "Single", true)?;
+        let local = save(6, "Local", false)?;
+        let submit = |ids: Vec<String>, decision, body: &str| -> Result<String> {
+            let current = Review::load(&folder)?;
+            let selection = Selection {
+                decision,
+                summary: body.into(),
+                ids,
+            };
+            Batch::new(&current, current.version()?, selection)?.publish(&folder)
+        };
+        let selection = vec![first.id.clone(), other.id.clone()];
+        assert!(submit(vec![first.id.clone()], Decision::Comment, "").is_err());
+        assert!(Review::publish(&folder, &first, &session.base, &session.head, true).is_err());
+        let snapshot: Value = serde_json::from_slice(&fs::read("pending.json")?)?;
+        let mut pending = snapshot.clone();
+        pending["body"] = json!("General message entered on github.com");
+        fs::write("pending.json", serde_json::to_vec(&pending)?)?;
+        assert!(submit(selection.clone(), Decision::Approve, "").is_err());
+
+        // A comment created outside the app (on a later page) must not
+        // be included when submitting the pending review.
+        let mut pending = snapshot.clone();
+        let mut extra = pending["comments"][0].clone();
+        extra["id"] = json!("another-comment");
+        pending["comments"]
+            .as_array_mut()
+            .context("missing comments")?
+            .push(extra);
+        fs::write("pending.json", serde_json::to_vec(&pending)?)?;
+        assert!(submit(selection.clone(), Decision::Approve, "").is_err());
+        assert!(!Path::new("log").exists());
+        let mut pending = snapshot;
+        pending["comments"][1]["body"] = json!("Changed on GitHub");
+        fs::write("pending.json", serde_json::to_vec(&pending)?)?;
+        assert!(submit(selection.clone(), Decision::Comment, "").is_err());
+        Review::refresh_private(&folder)?;
+        assert_eq!(
+            Review::load(&folder)?.latest_draft(&other)?.body,
+            "Changed on GitHub"
+        );
+        assert!(!Path::new("log").exists());
+
+        fs::write("reject", "")?;
+        assert!(submit(selection.clone(), Decision::Approve, "").is_err());
+        fs::remove_file("reject")?;
+        let rejected = Review::load(&folder)?;
+        assert_eq!(rejected.pending_count(), 2);
+        assert!(rejected.link.receipts.is_empty());
+        let mut all = selection.clone();
+        all.push(local.id.clone());
+        submit(all, Decision::RequestChanges, "Please fix")?;
+        let current = Review::load(&folder)?;
+        assert_eq!(current.pending_count(), 0);
+        assert!(current.link.github_drafts.is_empty());
+        assert_eq!(current.link.note_ids[&first.id], 4_500_000_000);
+        for draft in [&first, &other, &local] {
+            let sent = current.latest_draft(draft)?;
+            assert!(current.editable(sent) && sent.published.is_some());
+        }
+        assert!(submit(selection, Decision::Comment, "").is_err());
+        let records = fs::read_to_string("log")?
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(
+            records,
+            vec![
+                json!(["POST","pulls/42/reviews/99/events",{"event":"APPROVE"}]),
+                json!(["POST","pulls/42/reviews/99/events",{"event":"REQUEST_CHANGES","body":"Please fix"}]),
+            ]
+        );
+        let single = save(6, "Comment only", true)?;
+        Review::publish(&folder, &single, &session.base, &session.head, true)?;
+        assert!(
+            Review::load(&folder)?
+                .latest_draft(&single)?
+                .published
+                .is_some()
+        );
+        let later = save(6, "After a network failure", true)?;
+        fs::write("lost", "")?;
+        assert!(submit(vec![later.id.clone()], Decision::Approve, "").is_err());
+        let uncertain = Review::load(&folder)?;
+        assert_eq!(uncertain.link.receipts.get(&later.id), Some(&None));
+        assert_eq!(
+            uncertain.link.receipts.get(&uncertain.decision_key()),
+            Some(&None)
+        );
+        assert!(submit(vec![later.id], Decision::Comment, "").is_err());
         Ok(())
     }
 

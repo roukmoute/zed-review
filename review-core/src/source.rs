@@ -327,10 +327,10 @@ impl Remote {
             Some(archived),
             |destination| checkout(destination, base, head, Origin::Remote(self, archived)),
         )?;
-        if self.provider == Provider::GitLab && !archived {
-            crate::Review::refresh_private(&folder).context(
-                "Actualisation des brouillons GitLab impossible. Ta copie reste disponible dans « Revues récentes ».",
-            )?;
+        if !archived {
+            crate::Review::refresh_private(&folder).with_context(|| format!(
+                "Actualisation des brouillons {} impossible. Ta copie reste disponible dans « Revues récentes ».", self.provider.name(),
+            ))?;
         }
         Ok(folder)
     }

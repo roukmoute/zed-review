@@ -1,7 +1,7 @@
 //! Only the final action sends the selection to the LSP for validation and publication.
 use super::{Decision, Review, batch, card::DraftBadge, source::Provider};
 use crate::appearance::{
-    self, ACCENT, ACTIVE_BG, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
+    self, ACCENT, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
 };
 use anyhow::{Context, Result, ensure};
 use crossbeam_channel::Sender;
@@ -21,7 +21,7 @@ struct Item {
     title: String,
     destination: String,
     body: String,
-    badge: Option<DraftBadge>,
+    badge: DraftBadge,
     #[serde(default)]
     checked: bool,
 }
@@ -34,6 +34,20 @@ struct Content {
     drafts: Vec<Item>,
     last_decision: Option<String>,
     uncertain: bool,
+}
+
+impl Content {
+    fn github_review(&self) -> bool {
+        self.provider == Provider::GitHub && self.drafts.iter().any(|item| item.badge.linked)
+    }
+
+    fn excludes_github_draft(&self) -> bool {
+        self.provider == Provider::GitHub
+            && self
+                .drafts
+                .iter()
+                .any(|item| item.badge.linked && !item.checked)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -261,15 +275,9 @@ impl Submission {
                     .font(semibold(14.))
                     .color(ACCENT),
             );
-            if count < total && ui.available_width() > 455. {
-                ui.colored_label(
-                    MUTED,
-                    if provider == Provider::GitLab {
-                        "Seuls les brouillons cochés seront publiés."
-                    } else {
-                        "Les autres brouillons restent locaux."
-                    },
-                );
+            if count < total && ui.available_width() > 455. && !self.content.excludes_github_draft()
+            {
+                ui.colored_label(MUTED, "Seuls les brouillons cochés seront publiés.");
             }
             if total > 0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -303,13 +311,11 @@ impl Submission {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 for item in &mut self.content.drafts {
-                    let (fill, stroke) = if !item.checked {
-                        (SURFACE, BORDER)
-                    } else if let Some(badge) = &item.badge {
-                        let color = badge.color();
+                    let color = item.badge.color();
+                    let (fill, stroke) = if item.checked {
                         (color.gamma_multiply(0.10), color)
                     } else {
-                        (ACTIVE_BG, ACCENT)
+                        (SURFACE, BORDER)
                     };
                     Frame::new()
                         .fill(fill)
@@ -320,18 +326,12 @@ impl Submission {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 4.;
                             let mut label = LayoutJob::default();
-                            if let Some(badge) = &item.badge {
-                                label.append(
-                                    &format!("●  {}", badge.label),
-                                    0.,
-                                    TextFormat::simple(semibold(12.), badge.color()),
-                                );
-                            }
                             label.append(
-                                &item.title,
-                                if item.badge.is_some() { 14. } else { 0. },
-                                TextFormat::simple(semibold(14.), INK),
+                                &format!("●  {}", item.badge.label),
+                                0.,
+                                TextFormat::simple(semibold(12.), color),
                             );
+                            label.append(&item.title, 14., TextFormat::simple(semibold(14.), INK));
                             label.append(
                                 &item.destination,
                                 16.,
@@ -392,8 +392,24 @@ impl Submission {
         let has_summary = !self.summary.trim().is_empty();
         let count = self.selected_count() + usize::from(has_summary);
         let missing_summary = required && !has_summary;
-        let valid = !missing_summary && (self.decision != Decision::Comment || count > 0);
+        let incomplete = self.content.excludes_github_draft();
+        let github_review = self.content.github_review();
+        if github_review {
+            ui.colored_label(
+                if incomplete { AMBER } else { MUTED },
+                "GitHub publie ensemble tous les brouillons de la revue en attente.",
+            );
+        }
+        if incomplete {
+            ui.colored_label(
+                AMBER,
+                "Recoche les brouillons GitHub ou utilise « − » sur leurs cartes pour les garder en local.",
+            );
+        }
+        let valid =
+            !incomplete && !missing_summary && (self.decision != Decision::Comment || count > 0);
         let label = match self.decision {
+            Decision::Comment if github_review => "Envoyer la revue GitHub".to_owned(),
             Decision::Comment => "Envoyer les commentaires".to_owned(),
             Decision::Approve => format!("Approuver la {}", provider.noun()),
             Decision::RequestChanges => "Demander des modifications".to_owned(),
@@ -405,7 +421,9 @@ impl Submission {
             let send = ui
                 .with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let send = appearance::primary(ui, &label, valid);
-                    let help = if missing_summary {
+                    let help = if incomplete {
+                        "Un brouillon de la revue GitHub est décoché.".to_owned()
+                    } else if missing_summary {
                         "Explique ta demande dans le commentaire général.".to_owned()
                     } else if !valid {
                         "Coche un brouillon ou écris un commentaire général.".to_owned()
@@ -515,7 +533,13 @@ mod tests {
         write_line(&mut pipe, &content_for_review(&review)?)?;
         let mut dialog: Content = serde_json::from_slice(&pipe)?;
         assert!(dialog.uncertain);
-        assert!(dialog.drafts.iter().all(|draft| draft.badge.is_none()));
+        assert!(
+            dialog
+                .drafts
+                .iter()
+                .all(|draft| draft.badge.color() == AMBER
+                    && draft.badge.label.starts_with("Brouillon local"))
+        );
         assert_eq!(
             dialog
                 .drafts
@@ -543,6 +567,68 @@ mod tests {
     }
 
     #[test]
+    fn github_requires_every_linked_draft_even_with_local_edits() -> Result<()> {
+        let mut review = sample_review(Provider::GitHub, "https://github.com/acme/demo/pull/42");
+        let draft = review
+            .drafts
+            .iter_mut()
+            .find(|draft| draft.id == "added")
+            .context("missing inline draft")?;
+        draft.target = Some(Target::Inline {
+            path: "main.rs".into(),
+            start: 5,
+            end: 7,
+        });
+        review.link.github_drafts.insert(
+            draft.id.clone(),
+            crate::github::DraftNote {
+                id: "comment".into(),
+                database_id: 14,
+                review_id: "review".into(),
+                author_id: 7,
+                body: draft.body.clone(),
+            },
+        );
+        let initial = content_for_review(&review)?;
+        assert!(initial.github_review());
+        assert!(initial.excludes_github_draft());
+
+        review.link.pending.insert("added".into());
+        let mut dialog = content_for_review(&review)?;
+        assert!(!dialog.excludes_github_draft());
+        let item = dialog
+            .drafts
+            .iter_mut()
+            .find(|draft| draft.checked)
+            .context("missing checked draft")?;
+        assert_eq!(item.badge.color(), BLUE);
+        assert_eq!(item.badge.label, "Brouillon GitHub");
+        item.checked = false;
+        assert!(dialog.excludes_github_draft());
+
+        review.link.pending.clear();
+        review
+            .link
+            .github_drafts
+            .get_mut("added")
+            .context("missing remote note")?
+            .body = "Avant".into();
+        let changed = content_for_review(&review)?;
+        assert!(
+            changed
+                .drafts
+                .iter()
+                .all(|draft| draft.badge.color() == AMBER)
+        );
+        assert!(changed.excludes_github_draft());
+        review.link.missing_drafts.insert("added".into());
+        let missing = content_for_review(&review)?;
+        assert!(!missing.github_review());
+        assert!(!missing.excludes_github_draft());
+        Ok(())
+    }
+
+    #[test]
     fn only_confirmed_matching_gitlab_drafts_are_blue() -> Result<()> {
         let mut review = sample_review(
             Provider::GitLab,
@@ -553,7 +639,7 @@ mod tests {
                 .drafts
                 .into_iter()
                 .find(|item| item.checked)
-                .and_then(|item| item.badge)
+                .map(|item| item.badge)
                 .context("missing checked draft badge")
         };
         // A preselected local draft from v0.4 has no private copy on GitLab.
@@ -578,6 +664,8 @@ mod tests {
         let changed = checked_badge(&review)?;
         assert_eq!(changed.color(), AMBER);
         assert!(changed.label.contains("Modifications locales"));
+        review.link.pending.clear();
+        assert!(!content_for_review(&review)?.excludes_github_draft());
         Ok(())
     }
 }

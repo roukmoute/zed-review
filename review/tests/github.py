@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from smoke import server, set_pending
+from smoke import edit_private, execute_toggle, save_markdown, server, set_pending
 
 
 URL = "https://github.com/team/project/pull/42"
@@ -26,7 +26,11 @@ endpoint = args[-1]
 pull = "repos/team/project/pulls/42"
 comment = "repos/team/project/pulls/comments/175"
 store = home / "comment.json"
-if method == "GET":
+if endpoint == "graphql":
+    from github_graphql import respond
+    assert method == "POST" and "--include" in args
+    respond(home, 9)
+elif method == "GET":
     if endpoint == "user":
         print('{"id": 9}')
     elif endpoint == pull:
@@ -59,6 +63,50 @@ else:
 '''
 
 
+def toggle_general(binary, folder, env):
+    with server(binary, folder, env) as (send, read, _):
+        initial = read()["params"]["diagnostics"]
+        # Unanchored comments have actions on line one but no dedicated diagnostic.
+        for index, include in enumerate((True, False)):
+            send("textDocument/codeAction", {
+                "textDocument": {"uri": (folder / "checkout/invoice.js").as_uri()},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "context": {"diagnostics": []}}, index * 2 + 2)
+            command, = (a["command"] for a in read()["result"]
+                        if a["command"]["command"] == "zed-review.togglePending" and "Résumé" in a["title"])
+            _, draft_id, flag = command["arguments"]
+            assert flag == include and "privé" not in command["title"]
+            assert execute_toggle(send, read, command, index * 2 + 3) == initial
+            state = json.loads((folder / "zed.json").read_text())
+            assert state.get("pending", []) == ([draft_id] if include else [])
+
+
+def recover_draft(binary, folder, env, home):
+    lost = home / "lose-thread-response"
+    lost.touch()
+    with server(binary, folder, env) as (send, read, _):
+        card = read()["params"]["diagnostics"][0]["data"]
+        send("workspace/executeCommand", {"command": "zed-review.togglePending",
+             "arguments": [card["runId"], card["draftId"], True]}, 2)
+        while True:
+            message = read()
+            if message.get("method") == "window/showMessage":
+                assert message["params"]["type"] == 1, message
+                break
+    state = json.loads((folder / "zed.json").read_text())
+    assert not lost.exists() and card["draftId"] in state["draft_creations"]
+    assert not state.get("pending") and not state["receipts"]
+    note = json.loads((home / "pending.json").read_text())["comments"][-1]
+    writes = (home / "mutations").read_bytes()
+    # Retrying after a restart should discover the previous write without repeating it.
+    set_pending(binary, folder, env, True)
+    state = json.loads((folder / "zed.json").read_text())
+    assert not state.get("draft_creations") and (home / "mutations").read_bytes() == writes
+    assert state["github_drafts"][card["draftId"]]["id"] == note["id"]
+    set_pending(binary, folder, env, False)
+    return note["id"]
+
+
 def exercise(binary, home):
     tools = home / "bin"
     tools.mkdir()
@@ -67,6 +115,7 @@ def exercise(binary, home):
     client = tools / "gh"
     client.write_text(CLIENT)
     client.chmod(0o700)
+    shutil.copyfile(Path(__file__).with_name("github_graphql.py"), tools / "github_graphql.py")
     env = dict(HOME=str(home), PATH=str(tools), GIT_CONFIG_NOSYSTEM="1",
                GIT_ALLOW_PROTOCOL="file", ZED_REVIEW_DATA=str(home / "data"), LANG="C.UTF-8")
 
@@ -80,8 +129,9 @@ def exercise(binary, home):
     session = json.loads((demo / "review.json").read_text())
     first = dict(body="La remise peut dépasser le total.", path="invoice.js", start=5, end=6)
     outside = dict(body="Cette ligne est hors diff.", path="invoice.js", start=1, end=1)
+    general = dict(title="Résumé", body="La facture manque de tests.")
     packet = dict(version=1, repository=str(demo / "checkout"), github_url=URL,
-                  base=session["base"], head=session["head"], comments=[first, outside])
+                  base=session["base"], head=session["head"], comments=[first, outside, general])
     payload = home / "input.json"
     for extra in (dict(gitlab_url="https://gitlab.example/team/project/-/merge_requests/42"),
                   dict(comments=[dict(body="Réponse", discussion="a" * 40)])):
@@ -96,16 +146,46 @@ def exercise(binary, home):
     pr.write_text(json.dumps(metadata))
     assert run("--prepare-only", URL) == str(folder)
     log = home / "writes"
+    mutations = home / "mutations"
+    pending = home / "pending.json"
+    revised = "La remise doit rester inférieure au total."
     corrected = "Vérifie aussi le cas où le montant est nul."
 
+    toggle_general(binary, folder, env)
+    assert not log.exists() and not mutations.exists()
     set_pending(binary, folder, env, True)
+    review = json.loads(pending.read_text())
+    assert review["state"] == "PENDING" and not log.exists()
+    note, = review["comments"]
+    assert note["body"] == first["body"] and note["state"] == "PENDING"
+    # A different comment added in GitHub's UI belongs to the same pending review.
+    unrelated = dict(note, id="PRC2", fullDatabaseId="2", body="Autre commentaire privé.")
+    review["comments"].insert(0, unrelated)
+    pending.write_text(json.dumps(review))
+    assert run("--prepare-only", URL) == str(folder)
+    edit_private(binary, folder, env, revised)
+    assert json.loads(pending.read_text())["comments"] == [unrelated, dict(note, body=revised)]
     set_pending(binary, folder, env, False)
-    assert not log.exists()
+    remaining = dict(review, comments=[unrelated])
+    assert json.loads(pending.read_text()) == remaining
+    assert not log.exists() and revised in run("--export", folder.name)
+    recovered_id = recover_draft(binary, folder, env, home)
+    thread = dict(pullRequestReviewId=review["id"], path="invoice.js", line=6, side="RIGHT",
+                  startLine=5, startSide="RIGHT")
+    private_writes = [
+        ["addPullRequestReview", dict(pullRequestId="PR", commitOID=session["head"])],
+        ["addPullRequestReviewThread", dict(thread, body=first["body"])],
+        ["updatePullRequestReviewComment", dict(pullRequestReviewCommentId=note["id"], body=revised)],
+        ["deletePullRequestReviewComment", dict(id=note["id"])],
+        ["addPullRequestReviewThread", dict(thread, body=revised)],
+        ["deletePullRequestReviewComment", dict(id=recovered_id)],
+    ]
+    assert [json.loads(line) for line in mutations.read_text().splitlines()] == private_writes
     with server(binary, folder, env) as (send, read, commands):
         assert "zed-review.submit" in commands
         initial = read()["params"]["diagnostics"]
         draft, other = (entry["data"] for entry in initial)
-        assert draft["available"] and not draft["published"]
+        assert draft["available"] and not draft["published"] and not draft["remoteDraft"]
 
         def actions(request_id, **context):
             send("textDocument/codeAction", {
@@ -155,16 +235,12 @@ def exercise(binary, home):
         assert untouched == other
         execute(5, "publish", draft, success=False)
         expected = dict(path="invoice.js", commit_id=session["head"], side="RIGHT", line=6,
-                        start_side="RIGHT", start_line=5, body=first["body"])
+                        start_side="RIGHT", start_line=5, body=revised)
         assert [json.loads(line) for line in log.read_text().splitlines()] == [
             ["POST", PULL + "/comments", expected]
         ]
 
-        editor = folder / (draft["draftId"] + ".md")
-        editor.write_text(corrected + "\n")
-        document = {"uri": editor.as_uri()}
-        send("textDocument/didOpen", {"textDocument": dict(document, text=editor.read_text())})
-        send("textDocument/didSave", {"textDocument": document})
+        save_markdown(send, folder, draft, corrected)
         edited = read()["params"]["diagnostics"][0]["data"]
         assert edited["published"] and edited["modified"]
         assert "Mettre à jour sur GitHub" in actions(12)["zed-review.update"]
@@ -175,6 +251,8 @@ def exercise(binary, home):
     assert [json.loads(line) for line in log.read_text().splitlines()] == [
         ["POST", PULL + "/comments", expected], ["PATCH", COMMENT, {"body": corrected}]
     ]
+    assert json.loads(pending.read_text()) == remaining
+    assert [json.loads(line) for line in mutations.read_text().splitlines()] == private_writes
     assert run("--prepare-only", "--import", payload) == str(folder)
     exported = run("--export", folder.name)
     assert exported.count(corrected) == 1 and first["body"] not in exported
@@ -184,4 +262,4 @@ def exercise(binary, home):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(sys.argv[1]).resolve(strict=True), Path(directory).resolve())
-    print("PASS: GitHub drafts, explicit multiline publication, edits and stale revision checks")
+    print("PASS: private GitHub review, recovery, local general draft, multiline publication, edits and stale revisions")

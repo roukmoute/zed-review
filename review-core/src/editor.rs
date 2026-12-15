@@ -33,6 +33,10 @@ struct Content {
     read_only: bool,
     editable: bool,
     provider: Option<Provider>,
+    #[serde(default)]
+    supports_private: bool,
+    #[serde(default)]
+    grouped_on_github: bool,
     published_body: Option<String>,
     badge: Option<DraftBadge>,
     #[serde(default)]
@@ -54,20 +58,20 @@ impl Content {
             .then_some(self.creating || self.in_review)
     }
 
-    fn status(&self) -> (&str, egui::Color32) {
+    fn status(&self, synced_body: Option<&str>) -> (&str, egui::Color32) {
         if let Some(published) = &self.published_body {
             return if published == &self.body {
                 ("Publié", ACCENT)
             } else {
-                ("Publié · Modifications locales", ACCENT)
+                ("Publié · Modifications locales", AMBER)
             };
         }
         if self.creating {
             ("Nouveau commentaire", MUTED)
+        } else if synced_body.is_some_and(|body| body != self.body) {
+            ("Brouillon · Modifications locales", AMBER)
         } else if let Some(badge) = &self.badge {
             (&badge.label, badge.color())
-        } else if self.in_review {
-            ("Brouillon dans la revue", BLUE)
         } else if self.editable {
             ("Brouillon local", AMBER)
         } else {
@@ -75,20 +79,20 @@ impl Content {
         }
     }
 
-    fn save_label(&self, choice: Option<bool>) -> (&'static str, egui::Color32) {
-        if self.published_body.is_some() {
-            ("Enregistrer localement", ACCENT)
-        } else if self.provider == Some(Provider::GitLab) {
-            match choice {
-                Some(true) if self.badge.as_ref().is_some_and(|badge| badge.synced) => {
-                    ("Mettre à jour le brouillon GitLab", BLUE)
-                }
-                Some(true) => ("Enregistrer le brouillon sur GitLab", BLUE),
-                _ if self.in_review => ("Garder uniquement en local", AMBER),
-                _ => ("Enregistrer en local", AMBER),
+    fn save_label(&self, choice: Option<bool>) -> (String, egui::Color32) {
+        match (choice, self.provider) {
+            (Some(true), Some(provider)) if self.supports_private => {
+                let name = provider.name();
+                let label = if self.badge.as_ref().is_some_and(|badge| badge.synced) {
+                    format!("Mettre à jour le brouillon {name}")
+                } else {
+                    format!("Enregistrer le brouillon sur {name}")
+                };
+                (label, BLUE)
             }
-        } else {
-            ("Enregistrer le brouillon", ACCENT)
+            (Some(true), _) => ("Garder dans la revue en local".into(), AMBER),
+            (Some(false), _) if self.in_review => ("Garder uniquement en local".into(), AMBER),
+            _ => ("Enregistrer en local".into(), AMBER),
         }
     }
 }
@@ -135,13 +139,25 @@ pub(super) fn open(
     preview: bool,
     events: Sender<Event>,
 ) -> Result<()> {
+    let badge = review
+        .available(draft)
+        .then(|| DraftBadge::for_review(review, draft));
+    let grouped_on_github = review.provider == Some(Provider::GitHub)
+        && badge.as_ref().is_some_and(|badge| badge.linked)
+        && review.drafts.iter().any(|other| {
+            other.id != draft.id
+                && review.available(other)
+                && DraftBadge::linked_to_review(review, other)
+        });
     let content = Content {
         creating,
         read_only: preview,
         provider: review.provider,
+        supports_private: review.supports_private(draft),
+        grouped_on_github,
         editable: creating || review.editable(draft),
         published_body: draft.published.as_ref().map(|p| p.body.clone()),
-        badge: DraftBadge::for_review(review, draft),
+        badge,
         pending_count: review.pending_count(),
         in_review: review.in_review(draft),
         title: draft.title.clone(),
@@ -247,6 +263,11 @@ pub fn run_editor() -> Result<()> {
             Ok(Box::new(Editor {
                 focus: !content.read_only,
                 review_choice: content.review_choice(),
+                synced_body: content
+                    .badge
+                    .as_ref()
+                    .is_some_and(|badge| badge.synced)
+                    .then(|| content.body.clone()),
                 content,
                 preview: false,
                 markdown: CommonMarkCache::default(),
@@ -261,6 +282,7 @@ pub fn run_editor() -> Result<()> {
 struct Editor {
     content: Content,
     review_choice: Option<bool>,
+    synced_body: Option<String>,
     preview: bool,
     markdown: CommonMarkCache,
     focus: bool,
@@ -311,7 +333,7 @@ impl Editor {
     }
 
     fn header(&self, ui: &mut Ui) {
-        let (status, color) = self.content.status();
+        let (status, color) = self.content.status(self.synced_body.as_deref());
         let title = |ui: &mut Ui, size| {
             ui.add(
                 egui::Label::new(
@@ -570,19 +592,15 @@ impl Editor {
         };
         ui.horizontal(|ui| {
             let count = self.content.pending_count;
-            let gitlab = self.content.provider == Some(Provider::GitLab);
-            let label = if gitlab && self.content.in_review {
+            let private = self.content.supports_private;
+            let label = if self.content.in_review {
                 "Conserver dans la revue"
             } else if count == 0 {
                 "Démarrer une revue"
             } else {
                 "Ajouter à la revue"
             };
-            let color = match (gitlab, *include) {
-                (true, true) => BLUE,
-                (true, false) => AMBER,
-                _ => INK,
-            };
+            let color = if private && *include { BLUE } else { AMBER };
             ui.checkbox(
                 include,
                 RichText::new(label).font(semibold(14.)).color(color),
@@ -590,18 +608,19 @@ impl Editor {
             if count > 0 {
                 ui.label(
                     RichText::new(format!("{} en attente", super::batch::count(count)))
-                        .color(if gitlab { MUTED } else { ACCENT })
+                        .color(MUTED)
                         .size(13.),
                 );
             }
             ui.separator();
-            let hint = match (gitlab, *include, self.content.in_review) {
-                (true, true, _) => "Visible uniquement par toi dans la MR.",
-                (true, false, true) => "Enregistrer ne gardera que la copie locale.",
-                (true, false, false) => "Le brouillon restera sur cet appareil.",
-                (false, true, _) => "Le brouillon reste local jusqu’à l’envoi de la revue.",
-                (false, false, true) => "Enregistrer retirera ce brouillon de la revue.",
-                (false, false, false) => "Ce brouillon sera enregistré à part.",
+            let hint = match (*include, private, self.content.provider) {
+                (true, true, Some(Provider::GitHub)) => "Visible uniquement par toi dans la PR.",
+                (true, true, Some(Provider::GitLab)) => "Visible uniquement par toi dans la MR.",
+                (true, _, _) => "Sans ligne de code, le brouillon reste local.",
+                (false, _, _) if self.content.in_review => {
+                    "Enregistrer ne gardera que la copie locale."
+                }
+                (false, _, _) => "Le brouillon restera sur cet appareil.",
             };
             ui.label(RichText::new(hint).size(12.).color(MUTED));
         });
@@ -611,7 +630,7 @@ impl Editor {
         let valid = !self.content.body.trim().is_empty();
         let published = self.content.published_body.as_ref();
         let (save_label, color) = self.content.save_label(self.review_choice);
-        let save = appearance::colored_button(ui, save_label, valid, color)
+        let save = appearance::colored_button(ui, &save_label, valid, color)
             .then(|| Action::save(self.review_choice));
         let Some(provider) = self.content.provider else {
             return save;
@@ -622,15 +641,21 @@ impl Editor {
                 provider.publication_label(true),
                 "Modifier le commentaire existant",
             ),
+            (None, Some(true)) if self.content.grouped_on_github => (
+                Action::Finish,
+                "Envoyer la revue…".into(),
+                "Enregistrer ce brouillon privé et vérifier toute la revue GitHub avant l’envoi.",
+            ),
             (None, Some(true)) => (
                 Action::Finish,
                 "Terminer la revue…".into(),
-                if provider == Provider::GitLab {
-                    "Enregistrer le brouillon privé sur GitLab puis choisir les commentaires et la décision avant l’envoi."
+                if self.content.supports_private {
+                    "Enregistrer le brouillon privé puis vérifier la revue avant l’envoi."
                 } else {
-                    "Enregistrer ce brouillon et choisir les commentaires et la décision avant l’envoi."
+                    "Enregistrer le brouillon local puis vérifier la revue avant l’envoi."
                 },
             ),
+            (None, _) if self.content.grouped_on_github => return save,
             _ => (
                 Action::Publish,
                 provider.publication_label(false),
@@ -851,29 +876,48 @@ mod tests {
     }
 
     #[test]
-    fn saved_status_is_independent_of_the_next_gitlab_action() -> Result<()> {
+    fn saved_status_is_independent_of_the_next_private_action() -> Result<()> {
         let mut content: Content = serde_json::from_value(json!({
-            "creating": false, "read_only": false, "editable": true, "provider": "GitLab",
+            "creating": false, "read_only": false, "editable": true, "provider": "GitHub",
             "title": "Titre", "destination": "main.rs:2", "url": "", "body": "Texte",
             "badge": {"label": "Brouillon local", "synced": false}
         }))?;
-        assert_eq!(content.save_label(Some(true)).1, BLUE);
-        assert_eq!(content.status(), ("Brouillon local", AMBER));
-
-        content.in_review = true;
-        content.badge = Some(DraftBadge {
-            label: "Brouillon GitLab".into(),
-            synced: true,
-        });
-        assert_eq!(
-            content.save_label(Some(false)),
-            ("Garder uniquement en local", AMBER)
-        );
-        assert_eq!(content.status(), ("Brouillon GitLab", BLUE));
+        assert_eq!(content.save_label(Some(true)).1, AMBER);
+        assert_eq!(content.status(None), ("Brouillon local", AMBER));
+        content.supports_private = true;
+        for provider in [Provider::GitHub, Provider::GitLab] {
+            content.provider = Some(provider);
+            content.in_review = false;
+            content.badge = None;
+            let name = provider.name();
+            assert_eq!(
+                content.save_label(Some(true)),
+                (format!("Enregistrer le brouillon sur {name}"), BLUE)
+            );
+            assert_eq!(content.status(None), ("Brouillon local", AMBER));
+            content.in_review = true;
+            let label = format!("Brouillon {name}");
+            content.badge = Some(DraftBadge {
+                label: label.clone(),
+                synced: true,
+                linked: true,
+            });
+            assert_eq!(
+                content.save_label(Some(false)),
+                ("Garder uniquement en local".into(), AMBER)
+            );
+            assert_eq!(content.status(Some("Texte")), (label.as_str(), BLUE));
+            assert_eq!(content.status(Some("Avant")).1, AMBER);
+        }
 
         content.badge = None;
         content.published_body = Some(content.body.clone());
-        assert_eq!(content.status(), ("Publié", ACCENT));
+        assert_eq!(content.status(None), ("Publié", ACCENT));
+        content.body.push('!');
+        assert_eq!(
+            content.status(None),
+            ("Publié · Modifications locales", AMBER)
+        );
         Ok(())
     }
 

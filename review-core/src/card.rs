@@ -1,6 +1,6 @@
 //! Display-only views. The draft's original Markdown remains the only input
 //! to editing, saving and publication.
-use super::{Draft, Review, appearance, formatting, source::Provider};
+use super::{Draft, Review, appearance, formatting};
 use eframe::egui::Color32;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
@@ -64,14 +64,21 @@ pub(super) struct Card {
 pub(super) struct DraftBadge {
     pub label: String,
     pub synced: bool,
+    #[serde(default)]
+    pub linked: bool,
 }
 
 impl DraftBadge {
-    pub fn for_review(review: &Review, draft: &Draft) -> Option<Self> {
-        (review.provider == Some(Provider::GitLab) && review.available(draft)).then(|| Self {
+    pub fn linked_to_review(review: &Review, draft: &Draft) -> bool {
+        review.has_private_note(draft) && !review.link.missing_drafts.contains(&draft.id)
+    }
+
+    pub fn for_review(review: &Review, draft: &Draft) -> Self {
+        Self {
             label: draft.status(&review.link).into(),
-            synced: review.gitlab_draft(draft),
-        })
+            synced: review.remote_draft(draft),
+            linked: Self::linked_to_review(review, draft),
+        }
     }
 
     pub fn color(&self) -> Color32 {
@@ -92,13 +99,11 @@ impl Draft {
                 .next()
                 .and_then(|_| review.suggestion(self));
             let status = self.status(&review.link);
-            let icon = if self.published.is_some() {
+            let icon = if self.published.is_some() && !self.modified() {
                 "🟢"
-            } else if review.gitlab_draft(self)
-                || (review.provider == Some(Provider::GitHub) && review.in_review(self))
-            {
+            } else if review.remote_draft(self) {
                 "🔵"
-            } else if self.target.is_some() {
+            } else if self.target.is_some() || self.modified() {
                 "🟡"
             } else {
                 "⚪"

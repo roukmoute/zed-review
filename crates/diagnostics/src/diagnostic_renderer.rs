@@ -223,8 +223,9 @@ impl editor::DiagnosticRenderer for DiagnosticRenderer {
 
 #[derive(Clone)]
 struct ReviewActions {
-    github: bool,
-    gitlab_draft: bool,
+    provider: &'static str,
+    remote_draft: bool,
+    supports_private: bool,
     group_id: usize,
     arguments: Vec<serde_json::Value>,
     available: bool,
@@ -238,8 +239,13 @@ impl ReviewActions {
     fn from_diagnostic(diagnostic: &Diagnostic) -> Option<Self> {
         let data = diagnostic.data.as_ref()?;
         Some(Self {
-            github: data["provider"] == "GitHub",
-            gitlab_draft: data["gitlabDraft"] == true,
+            provider: if data["provider"] == "GitHub" {
+                "GitHub"
+            } else {
+                "GitLab"
+            },
+            remote_draft: data["remoteDraft"] == true,
+            supports_private: data["supportsPrivate"] == true,
             group_id: diagnostic.group_id,
             arguments: vec![
                 data.get("runId")?.as_str()?.into(),
@@ -255,7 +261,8 @@ impl ReviewActions {
 
     fn buttons(&self, editor: WeakEntity<Editor>) -> impl IntoElement {
         const TOGGLE_PENDING: &str = "zed-review.togglePending";
-        let action = |command: &'static str, icon, title: &'static str| {
+        let provider = self.provider;
+        let action = |command: &'static str, icon, title: SharedString| {
             let editor = editor.clone();
             let mut arguments = self.arguments.clone();
             arguments.push((command == TOGGLE_PENDING && !self.in_review).into());
@@ -295,11 +302,11 @@ impl ReviewActions {
                     "zed-review.edit",
                     IconName::Pencil,
                     if self.published {
-                        "Modifier le commentaire publié"
-                    } else if self.gitlab_draft {
-                        "Modifier le brouillon privé sur GitLab"
+                        "Modifier le commentaire publié".into()
+                    } else if self.remote_draft {
+                        format!("Modifier le brouillon privé sur {provider}").into()
                     } else {
-                        "Modifier le brouillon"
+                        "Modifier le brouillon".into()
                     },
                 ))
             })
@@ -307,11 +314,7 @@ impl ReviewActions {
                 row.child(action(
                     "zed-review.publish",
                     IconName::Send,
-                    if self.github {
-                        "Publier immédiatement ce commentaire sur GitHub"
-                    } else {
-                        "Publier immédiatement ce commentaire sur GitLab"
-                    },
+                    format!("Publier immédiatement ce commentaire sur {provider}").into(),
                 ))
             })
             .when(self.available || self.in_review, |row| {
@@ -319,22 +322,24 @@ impl ReviewActions {
                     action(
                         TOGGLE_PENDING,
                         IconName::SquareMinus,
-                        if self.github {
-                            "Retirer de la revue et conserver le brouillon"
-                        } else if self.gitlab_draft {
-                            "Retirer le brouillon privé de GitLab et le garder en local"
+                        if self.remote_draft {
+                            format!(
+                                "Retirer le brouillon privé de {provider} et le garder en local"
+                            )
+                            .into()
                         } else {
-                            "Retirer de la revue et ne conserver que la copie locale"
+                            "Retirer de la revue et ne conserver que la copie locale".into()
                         },
                     )
                 } else {
                     action(
                         TOGGLE_PENDING,
                         IconName::SquarePlus,
-                        if self.github {
-                            "Ajouter à la revue sans publier"
+                        if self.supports_private {
+                            format!("Ajouter à la revue comme brouillon privé sur {provider}")
+                                .into()
                         } else {
-                            "Ajouter à la revue comme brouillon privé sur GitLab"
+                            "Ajouter à la revue en gardant le brouillon en local".into()
                         },
                     )
                 })
@@ -343,11 +348,7 @@ impl ReviewActions {
                 row.child(action(
                     "zed-review.update",
                     IconName::Send,
-                    if self.github {
-                        "Mettre à jour le commentaire sur GitHub"
-                    } else {
-                        "Mettre à jour le commentaire sur GitLab"
-                    },
+                    format!("Mettre à jour le commentaire sur {provider}").into(),
                 ))
             })
     }
@@ -371,9 +372,9 @@ impl DiagnosticBlock {
         let max_width = bcx.em_width * 120.;
 
         let (background_color, border_color) = if let Some(review) = &self.review {
-            let color = if review.published {
+            let color = if review.published && !review.modified {
                 status_colors.success
-            } else if review.gitlab_draft || (review.github && review.in_review) {
+            } else if review.remote_draft {
                 status_colors.info
             } else {
                 status_colors.warning

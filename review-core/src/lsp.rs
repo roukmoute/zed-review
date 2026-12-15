@@ -109,7 +109,8 @@ impl Review {
                 "data":{"runId": self.link.run_id, "draftId": draft.id, "provider": self.provider,
                     "available": self.available(draft) && !self.in_review(draft),
                     "inReview": self.in_review(draft),
-                    "gitlabDraft": self.gitlab_draft(draft),
+                    "remoteDraft": self.remote_draft(draft),
+                    "supportsPrivate": self.supports_private(draft),
                     "editable": self.editable(draft), "published": draft.published.is_some(),
                     "modified": self.provider.is_some() && draft.modified()}
             }));
@@ -170,19 +171,27 @@ impl Review {
                         if self.in_review(draft) {
                             action(
                                 TOGGLE_PENDING,
-                                if self.needs_sync(draft, false) {
-                                    "Retirer le brouillon de GitLab et le garder en local"
-                                } else {
-                                    "Retirer de la revue"
+                                match (self.needs_sync(draft, false), provider) {
+                                    (true, Provider::GitHub) => {
+                                        "Retirer le brouillon de GitHub et le garder en local"
+                                    }
+                                    (true, Provider::GitLab) => {
+                                        "Retirer le brouillon de GitLab et le garder en local"
+                                    }
+                                    _ => "Retirer de la revue",
                                 },
                             );
                         } else {
                             action(
                                 TOGGLE_PENDING,
-                                if provider == Provider::GitLab {
-                                    "Ajouter à la revue · Brouillon privé GitLab"
-                                } else {
-                                    "Ajouter à la revue"
+                                match (self.supports_private(draft), provider) {
+                                    (true, Provider::GitHub) => {
+                                        "Ajouter à la revue · Brouillon privé GitHub"
+                                    }
+                                    (true, Provider::GitLab) => {
+                                        "Ajouter à la revue · Brouillon privé GitLab"
+                                    }
+                                    _ => "Ajouter à la revue",
                                 },
                             );
                             action(PUBLISH, &provider.publication_label(false));
@@ -513,7 +522,7 @@ impl Server<'_> {
     fn sync_private(&mut self, draft: Draft, include: bool) -> Result<()> {
         self.publish(move |folder| {
             Review::sync_private(folder, &draft, include)
-                .context("Texte conservé en local. Vérifie le brouillon privé sur GitLab")?;
+                .context("Texte conservé en local. Vérifie le brouillon privé en ligne")?;
             Ok(String::new())
         })
     }

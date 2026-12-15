@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Offline gh fixture for batch::tests::github_batch."""
+"""Offline gh fixture for GitHub batch tests."""
 
 import json
 from pathlib import Path
@@ -13,11 +13,18 @@ endpoint = args[-1].removeprefix("repos/acme/demo/")
 pull = "https://api.github.com/repos/acme/demo/pulls/42"
 actor = {"id": 7}
 
+if endpoint == "graphql":
+    from github_graphql import respond
+    respond(home, actor["id"])
+    sys.exit()
+
 if method == "GET":
     if endpoint == "user":
         print(json.dumps(actor))
-    elif endpoint == "pulls/42":
+    elif endpoint in ("pulls/41", "pulls/42"):
         print((home / "pr.json").read_text())
+    elif endpoint in ("pulls/41/files?per_page=100&page=1", "pulls/42/files?per_page=100&page=1"):
+        print(json.dumps([{"filename": "invoice.js", "patch": "@@ -3 +3,5 @@\n }\n+\n+checkout\n+amount\n+return"}]))
     else:
         assert endpoint == "pulls/42/reviews/72"
         print((home / "review.json").read_text())
@@ -35,6 +42,15 @@ if (home / "lost").exists():
     sys.exit(1)
 if endpoint == "issues/42/comments":
     note = dict(body, id=71, user=actor, issue_url="https://api.github.com/repos/acme/demo/issues/42")
+elif endpoint == "pulls/42/reviews/99/events":
+    pending = home / "pending.json"
+    review = json.loads(pending.read_text())
+    assert method == "POST" and review["state"] == "PENDING" and not review["body"]
+    assert set(body) <= {"body", "event"}
+    state = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}
+    note = dict(body, user=actor, id=99, state=state[body["event"]], pull_request_url=pull,
+                commit_id=review["commit"]["oid"])
+    pending.unlink()
 elif method == "PUT":
     assert endpoint == "pulls/42/reviews/72"
     note = dict(json.loads((home / "review.json").read_text()), **body)

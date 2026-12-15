@@ -7,6 +7,10 @@ use std::io::Write;
 use std::ops::RangeInclusive;
 use std::process::{Command, Stdio};
 
+mod drafts;
+pub(super) mod submission;
+pub(super) use drafts::{DraftNote, delete_draft, find_draft, list_drafts, save_draft};
+
 type Hunks = BTreeMap<String, Vec<RangeInclusive<u32>>>;
 
 pub(super) struct PullRequest {
@@ -148,6 +152,7 @@ impl PullRequest {
         &self,
         decision: Decision,
         summary: Option<&str>,
+        pending: Option<u64>,
         before: impl FnOnce() -> Result<()>,
     ) -> Result<(String, Option<u64>)> {
         let (event, state) = match decision {
@@ -155,26 +160,36 @@ impl PullRequest {
             Decision::RequestChanges => ("REQUEST_CHANGES", "CHANGES_REQUESTED"),
             Decision::Comment => ("COMMENT", "COMMENTED"),
         };
-        let mut payload = json!({"commit_id":self.head, "event":event});
+        let mut payload = json!({"event":event});
+        let endpoint = if let Some(id) = pending {
+            format!("{}/reviews/{id}/events", self.endpoint())
+        } else {
+            payload["commit_id"] = json!(self.head);
+            format!("{}/reviews", self.endpoint())
+        };
         if let Some(body) = summary.filter(|text| !text.trim().is_empty()) {
             check_suggestions(body, false)?;
             payload["body"] = json!(body);
         } else {
             ensure!(
-                decision == Decision::Approve,
+                decision == Decision::Approve
+                    || (pending.is_some() && decision == Decision::Comment),
                 "Ajoute un message général à cette revue GitHub."
             );
         }
-        let actor = self.validate(decision)?;
-        let response = send(
-            "POST",
-            &format!("{}/reviews", self.endpoint()),
-            &payload,
-            before,
-        )?;
+        // The last read of a pending review already checked the account and
+        // both revisions. Keep that full comment check as close as possible
+        // to the submit request, without more network round trips in between.
+        let actor = if pending.is_some() {
+            self.actor.get().context("Compte GitHub non vérifié.")?
+        } else {
+            self.validate(decision)?
+        };
+        let response = send("POST", &endpoint, &payload, before)?;
         let id = identifier(&response)?;
         ensure!(
-            response["user"]["id"] == actor
+            pending.is_none_or(|expected| id == expected)
+                && response["user"]["id"] == actor
                 && response["state"] == state
                 && self.matches_revision(&response),
             "Décision non confirmée. Vérifie la PR sur GitHub."
@@ -378,9 +393,12 @@ fn send(
         ])
         .stdin(Stdio::piped());
     before()?;
-    let mut child = request
-        .spawn()
-        .context("Impossible de lancer gh. Vérifie que GitHub CLI est installé.")?;
+    let mut child = match request.spawn() {
+        Ok(child) => child,
+        Err(_) => bail!(Rejected(
+            "Impossible de lancer gh. Vérifie que GitHub CLI est installé."
+        )),
+    };
     let written = child
         .stdin
         .take()
@@ -391,6 +409,9 @@ fn send(
         .context("Réponse de gh indisponible.")?;
     let body = response_body(&response.stdout)?;
     written.context("Envoi interrompu. Vérifie la PR sur GitHub.")?;
+    if endpoint == "graphql" {
+        return drafts::graphql_data(body, response.status.success());
+    }
     ensure!(
         response.status.success(),
         "Envoi non confirmé. Vérifie la PR sur GitHub."
