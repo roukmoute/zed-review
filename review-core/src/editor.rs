@@ -51,6 +51,11 @@ struct Content {
 }
 
 impl Content {
+    fn github_summary(&self) -> bool {
+        self.provider == Some(Provider::GitHub)
+            && self.badge.as_ref().is_some_and(|badge| badge.general)
+    }
+
     fn review_choice(&self) -> Option<bool> {
         // An imported draft is never included just because another comment
         // has already started a review.
@@ -81,6 +86,9 @@ impl Content {
 
     fn save_label(&self, choice: Option<bool>) -> (String, egui::Color32) {
         match (choice, self.provider) {
+            (Some(true), _) if self.github_summary() && self.supports_private => {
+                ("Enregistrer dans le résumé GitHub".into(), BLUE)
+            }
             (Some(true), Some(provider)) if self.supports_private => {
                 let name = provider.name();
                 let label = if self.badge.as_ref().is_some_and(|badge| badge.synced) {
@@ -614,9 +622,15 @@ impl Editor {
             }
             ui.separator();
             let hint = match (*include, private, self.content.provider) {
+                (true, true, _) if self.content.github_summary() => {
+                    "Résumé Markdown privé de la PR."
+                }
                 (true, true, Some(Provider::GitHub)) => "Visible uniquement par toi dans la PR.",
                 (true, true, Some(Provider::GitLab)) => "Visible uniquement par toi dans la MR.",
-                (true, _, _) => "Sans ligne de code, le brouillon reste local.",
+                (true, _, _) => "Le brouillon reste en local.",
+                (false, _, _) if self.content.github_summary() && self.content.in_review => {
+                    "Retire ce commentaire du résumé privé."
+                }
                 (false, _, _) if self.content.in_review => {
                     "Enregistrer ne gardera que la copie locale."
                 }
@@ -624,6 +638,9 @@ impl Editor {
             };
             ui.label(RichText::new(hint).size(12.).color(MUTED));
         });
+        if *include && self.content.github_summary() {
+            ui.label(RichText::new("Envoie la revue depuis Zed. Le site GitHub peut omettre le résumé des commentaires généraux.").size(12.).color(MUTED));
+        }
     }
 
     fn buttons(&self, ui: &mut Ui) -> Option<Action> {
@@ -641,11 +658,15 @@ impl Editor {
                 provider.publication_label(true),
                 "Modifier le commentaire existant",
             ),
-            (None, Some(true)) if self.content.grouped_on_github => (
-                Action::Finish,
-                "Envoyer la revue…".into(),
-                "Enregistrer ce brouillon privé et vérifier toute la revue GitHub avant l’envoi.",
-            ),
+            (None, Some(true))
+                if self.content.grouped_on_github || self.content.github_summary() =>
+            {
+                (
+                    Action::Finish,
+                    "Envoyer la revue…".into(),
+                    "Enregistrer ce brouillon privé et vérifier toute la revue GitHub avant l’envoi.",
+                )
+            }
             (None, Some(true)) => (
                 Action::Finish,
                 "Terminer la revue…".into(),
@@ -901,6 +922,7 @@ mod tests {
                 label: label.clone(),
                 synced: true,
                 linked: true,
+                general: false,
             });
             assert_eq!(
                 content.save_label(Some(false)),

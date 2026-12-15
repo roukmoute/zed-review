@@ -67,6 +67,8 @@ struct Handoff {
     note_ids: BTreeMap<String, u64>,
     #[serde(default)]
     manual: Vec<Manual>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    general: Vec<String>,
     // Only explicit local choices join the next submission. Imports never
     // supply this set, even when they append drafts to an active review.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -75,6 +77,10 @@ struct Handoff {
     gitlab_drafts: BTreeMap<String, gitlab::DraftNote>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     github_drafts: BTreeMap<String, github::DraftNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    github_summary: Option<github::summary::Summary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    published_summaries: BTreeMap<String, Vec<github::summary::Part>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     draft_creations: BTreeMap<String, private_drafts::Creation>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -293,6 +299,21 @@ impl Draft {
             Some(Some(_)) => "Publié",
             Some(None) => "Envoi incertain, vérifier sur la plateforme",
             None if self.target.is_none() => "Ancre ou fil introuvable, lecture seule",
+            None if link
+                .github_summary
+                .as_ref()
+                .is_some_and(|summary| summary.includes(self)) =>
+            {
+                if link
+                    .github_summary
+                    .as_ref()
+                    .is_some_and(|summary| summary.synced(self))
+                {
+                    "Brouillon GitHub"
+                } else {
+                    "Brouillon local · Résumé GitHub à vérifier"
+                }
+            }
             None if link.missing_drafts.contains(&self.id) => {
                 if link.github_drafts.contains_key(&self.id) {
                     "Brouillon local · Introuvable sur GitHub"
@@ -490,6 +511,14 @@ impl Review {
             let draft = review.manual_draft(manual)?;
             review.drafts.push(draft);
         }
+        for id in &review.link.general {
+            let body = review
+                .link
+                .edits
+                .get(id)
+                .context("Commentaire général manquant.")?;
+            review.drafts.push(review.general_draft(id, body)?);
+        }
         // Keep published summaries editable alongside imported comments.
         for (id, body) in &review.link.edits {
             if id.starts_with("summary-") && matches!(review.link.receipts.get(id), Some(Some(_))) {
@@ -603,6 +632,33 @@ impl Review {
         })
     }
 
+    fn general_draft(&self, id: &str, body: &str) -> Result<Draft> {
+        let key = Sha256::digest(serde_json::to_vec(&(
+            &self.link.run_id,
+            &self.head,
+            &self.base,
+            id,
+        ))?);
+        Ok(Draft {
+            id: id.into(),
+            title: "Commentaire général".into(),
+            destination: "Discussion générale".into(),
+            body: body.into(),
+            editor: self
+                .runtime
+                .join(format!("Commentaire général - {key:x}.md")),
+            target: Some(Target::General),
+            ..Draft::default()
+        })
+    }
+
+    fn new_general(&self) -> Result<Draft> {
+        self.remote()?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).context("Impossible de créer l’identifiant du brouillon.")?;
+        self.general_draft(&format!("general-{:032x}", u128::from_le_bytes(nonce)), "")
+    }
+
     fn new_draft(&self, path: &str, start: u32, end: u32) -> Result<Draft> {
         let current = Self::load(&self.folder)?;
         ensure!(
@@ -626,9 +682,6 @@ impl Review {
     fn save_new(folder: &Path, draft: &Draft, body: &str, in_review: bool) -> Result<()> {
         let _lock = engine::acquire_review(folder)?;
         let mut current = Self::load(folder)?;
-        let Some(Target::Inline { path, start, end }) = &draft.target else {
-            bail!("Ancre du commentaire absente.");
-        };
         ensure!(!body.trim().is_empty(), "Le commentaire est vide.");
         ensure!(
             !current.drafts.iter().any(|d| d.id == draft.id)
@@ -636,14 +689,28 @@ impl Review {
                 && !current.link.edits.contains_key(&draft.id),
             "Ce brouillon a déjà été enregistré."
         );
-        let manual = Manual {
-            id: draft.id.clone(),
-            path: path.clone(),
-            start: *start,
-            end: *end,
-            body: body.into(),
+        let saved = match &draft.target {
+            Some(Target::General) if draft.id.starts_with("general-") => {
+                current.remote()?;
+                let saved = current.general_draft(&draft.id, body)?;
+                current.link.general.push(draft.id.clone());
+                current.link.edits.insert(draft.id.clone(), body.into());
+                saved
+            }
+            Some(Target::Inline { path, start, end }) => {
+                let manual = Manual {
+                    id: draft.id.clone(),
+                    path: path.clone(),
+                    start: *start,
+                    end: *end,
+                    body: body.into(),
+                };
+                let saved = current.manual_draft(&manual)?;
+                current.link.manual.push(manual);
+                saved
+            }
+            _ => bail!("Ancre du commentaire absente."),
         };
-        let saved = current.manual_draft(&manual)?;
         ensure!(
             saved.editor == draft.editor
                 && saved.location == draft.location
@@ -652,7 +719,6 @@ impl Review {
             "La revue ou le fichier a changé. Rouvre le commentaire dans Zed."
         );
         current.set_pending(&saved, in_review)?;
-        current.link.manual.push(manual);
         current.link.save(folder)
     }
 
@@ -817,8 +883,20 @@ impl Review {
                 &draft.body,
                 before,
             )?,
-            Provider::GitHub => github::PullRequest::new(&self.url, &self.base, &self.head)?
-                .update(draft, publication, before)?,
+            Provider::GitHub => {
+                let pull = github::PullRequest::new(&self.url, &self.base, &self.head)?;
+                if let Some(parts) = self.link.published_summaries.get(&publication.receipt)
+                    && draft.target == Some(Target::General)
+                    && parts.iter().any(|part| part.id == draft.id)
+                {
+                    let updated = pull.update_summary_part(draft, publication, parts, before)?;
+                    self.link
+                        .published_summaries
+                        .insert(publication.receipt.clone(), updated);
+                } else {
+                    pull.update(draft, publication, before)?;
+                }
+            }
         }
         self.link.edits.insert(draft.id.clone(), draft.body.clone());
         self.link.corrections.remove(&draft.id);

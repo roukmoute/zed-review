@@ -89,7 +89,10 @@ impl Review {
             Destination::GitHub(pull) => pull
                 .review(
                     decision,
-                    summary.map(|draft| draft.body.as_str()),
+                    pending
+                        .as_ref()
+                        .and_then(|submission| submission.body.as_deref())
+                        .or_else(|| summary.map(|draft| draft.body.as_str())),
                     pending.as_ref().map(|submission| submission.id),
                     before,
                 )
@@ -101,6 +104,12 @@ impl Review {
                     if let Some(submission) = &pending {
                         for (draft, id) in &submission.comments {
                             self.record_publication(draft, id.to_string(), Some(*id));
+                        }
+                        if !submission.parts.is_empty() {
+                            self.link
+                                .published_summaries
+                                .insert(submission.id.to_string(), submission.parts.clone());
+                            self.link.github_summary = None;
                         }
                     }
                     if let Some(value) = receipt {
@@ -149,10 +158,6 @@ impl Batch {
             decision,
             summary,
         } = selection;
-        ensure!(
-            !decision.requires_summary(provider) || !summary.trim().is_empty(),
-            "Ajoute un message général pour demander des modifications sur GitHub."
-        );
         if decision != Decision::Comment {
             ensure!(
                 !matches!(review.link.receipts.get(&review.decision_key()), Some(None)),
@@ -173,6 +178,16 @@ impl Batch {
                 .context("Un brouillon sélectionné est indisponible.")?;
             drafts.push(draft.clone());
         }
+        ensure!(
+            !decision.requires_summary(provider)
+                || !summary.trim().is_empty()
+                || (provider == Provider::GitHub
+                    && review.has_pending_github_review()
+                    && drafts
+                        .iter()
+                        .any(|draft| draft.target == Some(Target::General))),
+            "Ajoute un message général pour demander des modifications sur GitHub."
+        );
         if !summary.trim().is_empty() {
             let hash = Sha256::digest(serde_json::to_vec(&(&review.head, &summary))?);
             let draft = Draft {
@@ -461,6 +476,110 @@ mod tests {
     }
 
     #[test]
+    fn github_general_comments() -> Result<()> {
+        if run_isolated(
+            "batch::tests::github_general_comments",
+            "gh",
+            include_bytes!("../../review/tests/review_gh.py"),
+        )? {
+            return Ok(());
+        }
+        let demo = launcher::demo()?;
+        let session = engine::load_review(&demo)?;
+        let url = "https://github.com/acme/demo/pull/42";
+        let folder = source::import(
+            &demo.join("checkout"),
+            None,
+            Some(url),
+            &session.base,
+            &session.head,
+        )?;
+        fs::write(
+            "pr.json",
+            serde_json::to_vec(&json!({
+                "html_url":url, "number":42, "user":{"id":8}, "state":"open",
+                "base":{"sha":session.base}, "head":{"sha":session.head}
+            }))?,
+        )?;
+        let save = |body: &str| -> Result<Draft> {
+            let draft = Review::load(&folder)?.new_general()?;
+            Review::save_new(&folder, &draft, body, true)?;
+            let saved = Review::load(&folder)?.latest_draft(&draft)?.clone();
+            Review::sync_private(&folder, &saved, true)?;
+            Ok(saved)
+        };
+        let first = save("Intro\n\n---\n\nDetails")?;
+        let second = save("Add tests")?;
+        let current = Review::load(&folder)?;
+        let selection = |ids| Selection {
+            ids,
+            decision: Decision::RequestChanges,
+            summary: String::new(),
+        };
+        let selected = vec![second.id.clone(), first.id.clone()];
+        let submit = |ids| -> Result<String> {
+            let current = Review::load(&folder)?;
+            Batch::new(&current, current.version()?, selection(ids))?.publish(&folder)
+        };
+        assert!(current.remote_draft(&first) && current.remote_draft(&second));
+        assert!(submit(vec![first.id.clone()]).is_err());
+        let pending: Value = serde_json::from_slice(&fs::read("pending.json")?)?;
+        let mut edited = pending.clone();
+        edited["body"] = json!("Edited from GitHub");
+        fs::write("pending.json", serde_json::to_vec(&edited)?)?;
+        Review::refresh_private(&folder)?;
+        let conflicted = Review::load(&folder)?;
+        assert!(!conflicted.remote_draft(&first));
+        assert_eq!(conflicted.latest_draft(&first)?.body, first.body);
+        assert!(submit(selected.clone()).is_err());
+        assert!(!Path::new("log").exists());
+        fs::write("pending.json", serde_json::to_vec(&pending)?)?;
+        fs::write("reject", "")?;
+        assert!(submit(selected.clone()).is_err());
+        fs::remove_file("reject")?;
+        assert_eq!(Review::load(&folder)?.pending_count(), 2);
+        submit(selected)?;
+        let current = Review::load(&folder)?;
+        assert!(current.link.github_summary.is_none());
+        assert_eq!(current.pending_count(), 0);
+        let record = |path| -> Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+        assert_eq!(
+            record("review.json")?["body"],
+            "Intro\n\n---\n\nDetails\n\n---\n\nAdd tests"
+        );
+        assert_eq!(record("review.json")?["state"], "CHANGES_REQUESTED");
+        let fix = |draft: &Draft, body: &str| -> Result<()> {
+            let current = Review::load(&folder)?;
+            let published = current.latest_draft(draft)?;
+            assert!(current.editable(published) && published.published.is_some());
+            Review::save_dialog(&folder, published, body, false)?;
+            Review::publish(&folder, published, &current.base, &current.head, false)?;
+            Ok(())
+        };
+        fix(&second, "Please add tests")?;
+        assert_eq!(
+            record("review.json")?["body"],
+            "Intro\n\n---\n\nDetails\n\n---\n\nPlease add tests"
+        );
+        fix(&first, "New intro")?;
+        assert_eq!(
+            record("review.json")?["body"],
+            "New intro\n\n---\n\nPlease add tests"
+        );
+        let mut remote = record("review.json")?;
+        remote["body"] = json!("External correction");
+        fs::write("review.json", serde_json::to_vec(&remote)?)?;
+        assert!(fix(&first, "Local correction").is_err());
+        assert_eq!(record("review.json")?, remote);
+        assert_eq!(
+            Review::load(&folder)?.latest_draft(&first)?.body,
+            "Local correction"
+        );
+        assert!(!fs::read_to_string("log")?.contains("/issues/"));
+        Ok(())
+    }
+
+    #[test]
     fn github_pending_batch() -> Result<()> {
         if run_isolated(
             "batch::tests::github_pending_batch",
@@ -547,12 +666,15 @@ mod tests {
         assert!(rejected.link.receipts.is_empty());
         let mut all = selection.clone();
         all.push(local.id.clone());
+        let general = rejected.new_general()?;
+        Review::save_new(&folder, &general, "General remark", false)?;
+        all.push(general.id.clone());
         submit(all, Decision::RequestChanges, "Please fix")?;
         let current = Review::load(&folder)?;
         assert_eq!(current.pending_count(), 0);
         assert!(current.link.github_drafts.is_empty());
         assert_eq!(current.link.note_ids[&first.id], 4_500_000_000);
-        for draft in [&first, &other, &local] {
+        for draft in [&first, &other, &local, &general] {
             let sent = current.latest_draft(draft)?;
             assert!(current.editable(sent) && sent.published.is_some());
         }
@@ -565,7 +687,7 @@ mod tests {
             records,
             vec![
                 json!(["POST","pulls/42/reviews/99/events",{"event":"APPROVE"}]),
-                json!(["POST","pulls/42/reviews/99/events",{"event":"REQUEST_CHANGES","body":"Please fix"}]),
+                json!(["POST","pulls/42/reviews/99/events",{"event":"REQUEST_CHANGES","body":"General remark\n\n---\n\nPlease fix"}]),
             ]
         );
         let single = save(6, "Comment only", true)?;

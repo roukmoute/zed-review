@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 use url::Url;
 
 const ADD: &str = "zed-review.add";
+const GENERAL: &str = "zed-review.addGeneral";
 const PUBLISH: &str = "zed-review.publish";
 const UPDATE: &str = "zed-review.update";
 const SUBMIT: &str = "zed-review.submit";
@@ -206,6 +207,9 @@ impl Review {
             }
         }
         if self.provider.is_some() && line_count > 0 {
+            let title = "Zed Review · Ajouter un commentaire général…";
+            actions.push(json!({"title":title,"kind":"quickfix",
+                "command":{"title":title,"command":GENERAL,"arguments":[self.link.run_id]}}));
             let count = self.pending_count();
             let title = if count == 0 {
                 "Zed Review · Envoyer la revue…".to_owned()
@@ -235,7 +239,10 @@ struct Server<'a> {
     next_id: i32,
     native_gutter: bool,
     choosing: Option<Version>,
-    choices: Sender<Result<Option<submission::Selection>>>,
+    choices: Sender<Result<Option<submission::Action>>>,
+    submission_form: submission::Form,
+    submitting: bool,
+    return_to_submission: bool,
     publishing: Option<Receiver<Result<String>>>,
     saving_dialog: Option<Sender<Result<(), String>>>,
     dialog: Option<Dialog>,
@@ -384,6 +391,13 @@ impl Server<'_> {
             return self.open_submission();
         }
         ensure!(args[0] == review.link.run_id, "La revue a changé.");
+        if params["command"] == GENERAL {
+            ensure!(
+                args == &json!([review.link.run_id]),
+                "Commande de revue invalide."
+            );
+            return self.open_dialog(review.new_general()?, true, false);
+        }
         if params["command"] == ADD {
             let file = args[1].as_str().context("Fichier indisponible.")?;
             let line = |i: usize| args[i].as_u64().context("Numéro de ligne invalide.");
@@ -497,18 +511,48 @@ impl Server<'_> {
         self.check_review_buffers()?;
         let review = self.review.as_ref().context("Revue indisponible.")?;
         let version = review.version()?;
-        submission::open(review, self.choices.clone())?;
+        submission::open(review, self.choices.clone(), &self.submission_form)?;
         self.choosing = Some(version);
         Ok(())
     }
 
-    fn selected(&mut self, result: Result<Option<submission::Selection>>) -> Result<()> {
+    fn selected(&mut self, result: Result<Option<submission::Action>>) -> Result<()> {
         let version = self.choosing.take().context("Fenêtre d’envoi fermée.")?;
-        let Some(selection) = result? else {
+        let Some(action) = result? else {
             return Ok(());
         };
         let review = self.review.as_ref().context("Revue indisponible.")?;
         self.check_review_buffers()?;
+        ensure!(
+            review.version()? == version,
+            "La revue a changé. Rouvre la sélection."
+        );
+        let selection = match action {
+            submission::Action::NewGeneral => {
+                self.open_dialog(review.new_general()?, true, false)?;
+                self.return_to_submission = true;
+                return Ok(());
+            }
+            submission::Action::Edit(id) => {
+                let draft = review
+                    .drafts
+                    .iter()
+                    .find(|draft| draft.id == id && review.editable(draft))
+                    .context("Commentaire général indisponible.")?;
+                self.open_dialog(draft.clone(), false, false)?;
+                self.return_to_submission = true;
+                return Ok(());
+            }
+            submission::Action::Toggle(id, include) => {
+                self.execute(&json!({"command":TOGGLE_PENDING,"arguments":[review.link.run_id, id, include]}))?;
+                if self.publishing.is_none() {
+                    return self.open_submission();
+                }
+                self.return_to_submission = true;
+                return Ok(());
+            }
+            submission::Action::Send(selection) => selection,
+        };
         let batch = Batch::new(review, version, selection)?;
         for draft in &batch.drafts {
             if !draft.editor.as_os_str().is_empty() {
@@ -516,7 +560,9 @@ impl Server<'_> {
             }
         }
         // Only the chooser's explicit send button returns a selection.
-        self.publish(move |folder| batch.publish(folder))
+        self.publish(move |folder| batch.publish(folder))?;
+        self.submitting = true;
+        Ok(())
     }
 
     fn sync_private(&mut self, draft: Draft, include: bool) -> Result<()> {
@@ -560,6 +606,9 @@ impl Server<'_> {
     }
 
     fn finished(&mut self, outcome: Result<String>) -> Result<()> {
+        if std::mem::take(&mut self.submitting) && outcome.is_ok() {
+            self.submission_form.clear();
+        }
         if let Some(reply) = self.saving_dialog.take() {
             let reloaded = self.reload();
             let result = outcome.map(|_| ()).and(reloaded);
@@ -568,6 +617,12 @@ impl Server<'_> {
         }
         if outcome.is_ok() || self.changed() {
             self.reload()?;
+        }
+        if self.dialog.is_none()
+            && std::mem::take(&mut self.return_to_submission)
+            && let Err(error) = self.open_submission()
+        {
+            self.message(1, format!("Zed Review · {error:#}"))?;
         }
         match outcome {
             Ok(message) if message.is_empty() => Ok(()),
@@ -643,6 +698,7 @@ impl Server<'_> {
             }
             editor::Event::Closed(result) => {
                 let saved = self.dialog.take().context("Éditeur fermé.")?.draft;
+                let resume = std::mem::take(&mut self.return_to_submission);
                 match result? {
                     Some(editor::Action::Finish) => self.open_submission()?,
                     Some(editor::Action::Publish) => {
@@ -654,7 +710,11 @@ impl Server<'_> {
                         );
                         self.publish_one(current.clone(), true)?;
                     }
-                    Some(editor::Action::Draft | editor::Action::Add) | None => {}
+                    Some(editor::Action::Draft | editor::Action::Add) | None => {
+                        if resume {
+                            self.open_submission()?;
+                        }
+                    }
                 }
             }
         }
@@ -765,7 +825,7 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
         let session = engine::load_review(folder)?;
         let mut commands = vec![OPEN, PREVIEW, EDIT, MARKDOWN, ADD];
         if session.provider().is_some() {
-            commands.extend([PUBLISH, UPDATE, SUBMIT, TOGGLE_PENDING]);
+            commands.extend([PUBLISH, UPDATE, SUBMIT, TOGGLE_PENDING, GENERAL]);
         }
         json!({"textDocumentSync":{"openClose":true,"change":1,"save":true},
             "experimental":{"zedReviewGutter":native_gutter},
@@ -791,6 +851,9 @@ fn run(connection: &Connection, root: &Path) -> Result<()> {
     let (choices, selections) = unbounded();
     let mut server = Server {
         choices,
+        submission_form: submission::Form::default(),
+        submitting: false,
+        return_to_submission: false,
         choosing: None,
         publishing: None,
         saving_dialog: None,

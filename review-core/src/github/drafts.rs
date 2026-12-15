@@ -14,6 +14,14 @@ pub(crate) struct DraftNote {
     pub body: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SummaryRef {
+    pub id: String,
+    pub database_id: u64,
+    pub author_id: u64,
+    pub body: String,
+}
+
 pub(super) struct PendingReview {
     pub id: String,
     pub database_id: u64,
@@ -56,6 +64,13 @@ query PendingReview($owner: String!, $name: String!, $number: Int!, $cursor: Str
 const START: &str = r#"
 mutation StartReview($input: AddPullRequestReviewInput!) {
   addPullRequestReview(input: $input) {
+    pullRequestReview { id fullDatabaseId body state viewerDidAuthor commit { oid } }
+  }
+}"#;
+
+const SUMMARY: &str = r#"
+mutation EditReviewBody($input: UpdatePullRequestReviewInput!) {
+  updatePullRequestReview(input: $input) {
     pullRequestReview { id fullDatabaseId body state viewerDidAuthor commit { oid } }
   }
 }"#;
@@ -186,9 +201,7 @@ impl PendingReview {
 
     fn note(&self, value: &Value, draft: &Draft) -> Result<DraftNote> {
         let Some(Target::Inline { path, start, end }) = &draft.target else {
-            bail!(
-                "GitHub accepte les brouillons sur les lignes du diff. Garde ce commentaire en local."
-            );
+            bail!("Les lignes de ce commentaire GitHub sont introuvables.");
         };
         ensure!(
             value["viewerDidAuthor"] == true
@@ -376,6 +389,97 @@ pub(super) fn pending(pull: &PullRequest) -> Result<Option<PendingReview>> {
     Ok(snapshot(pull)?.review)
 }
 
+fn review_for_write(pull: &PullRequest, create_if_missing: bool) -> Result<PendingReview> {
+    let snapshot = snapshot(pull)?;
+    if let Some(review) = snapshot.review {
+        return Ok(review);
+    }
+    ensure!(
+        create_if_missing,
+        "La revue GitHub n’est plus en attente. Vérifie la PR."
+    );
+    // Omitting event creates an empty PENDING review. Never send text
+    // before a private review ID is known, even on the first draft.
+    let data = graphql(
+        START,
+        json!({"input":{
+            "pullRequestId":snapshot.pull_id, "commitOID":pull.head
+        }}),
+        || Ok(()),
+    )?;
+    PendingReview::parse(
+        &data["addPullRequestReview"]["pullRequestReview"],
+        snapshot.author_id,
+        &pull.head,
+    )
+}
+
+impl From<&PendingReview> for SummaryRef {
+    fn from(review: &PendingReview) -> Self {
+        Self {
+            id: review.id.clone(),
+            database_id: review.database_id,
+            author_id: review.author_id,
+            body: review.body.clone(),
+        }
+    }
+}
+
+impl SummaryRef {
+    fn same_review(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.database_id == other.database_id
+            && self.author_id == other.author_id
+    }
+
+    fn change(&self, previous: Option<&Self>, body: &str) -> Result<Option<Value>> {
+        if let Some(previous) = previous {
+            ensure!(
+                self.same_review(previous),
+                "La revue en attente ou le compte GitHub a changé. Vérifie la PR."
+            );
+            // A previous update may have succeeded despite a lost response.
+            ensure!(
+                self.body == previous.body || self.body == body,
+                "Le message général a été modifié dans GitHub. Actualise la PR avant de le remplacer."
+            );
+        } else {
+            ensure!(
+                self.body.is_empty(),
+                "Cette revue contient déjà un message général sur GitHub. Vérifie-le avant de continuer."
+            );
+        }
+        Ok((self.body != body)
+            .then(|| json!({"input":{"pullRequestReviewId":self.id,"body":body}})))
+    }
+}
+
+pub(super) fn write_summary(
+    pull: &PullRequest,
+    previous: Option<&SummaryRef>,
+    body: &str,
+    before: impl FnOnce(&SummaryRef) -> Result<()>,
+) -> Result<SummaryRef> {
+    super::check_suggestions(body, false)?;
+    let review = review_for_write(pull, previous.is_none() && !body.is_empty())?;
+    let current = SummaryRef::from(&review);
+    let Some(variables) = current.change(previous, body)? else {
+        return Ok(current);
+    };
+    let data = graphql(SUMMARY, variables, || before(&current))?;
+    let updated = PendingReview::parse(
+        &data["updatePullRequestReview"]["pullRequestReview"],
+        current.author_id,
+        &pull.head,
+    )?;
+    let confirmed = SummaryRef::from(&updated);
+    ensure!(
+        current.same_review(&confirmed) && confirmed.body == body,
+        "Mise à jour du message général non confirmée. Vérifie la revue en attente sur GitHub."
+    );
+    Ok(confirmed)
+}
+
 pub(crate) fn list_drafts(
     url: &str,
     base: &str,
@@ -424,9 +528,7 @@ pub(crate) fn find_draft(
 
 fn thread_input(review: &PendingReview, draft: &Draft) -> Result<Value> {
     let Some(Target::Inline { path, start, end }) = &draft.target else {
-        bail!(
-            "Seuls les commentaires sur le diff peuvent être ajoutés à une revue GitHub en attente."
-        );
+        bail!("Sélectionne les lignes du diff pour créer un fil GitHub.");
     };
     ensure!(!review.id.is_empty(), "Identifiant de revue GitHub absent.");
     // Supplying only a pull request ID can post a public thread immediately.
@@ -450,34 +552,11 @@ pub(crate) fn save_draft(
 ) -> Result<DraftNote> {
     ensure!(
         matches!(draft.target, Some(Target::Inline { .. })),
-        "Conserve ce commentaire en local. GitHub accepte les brouillons sur le diff de la PR."
+        "Ce commentaire ne correspond pas à un fil du diff GitHub."
     );
     let pull = PullRequest::new(url, base, head)?;
     pull.comment(draft)?;
-    let snapshot = snapshot(&pull)?;
-    let review = match snapshot.review {
-        Some(review) => review,
-        None => {
-            ensure!(
-                previous.is_none(),
-                "La revue GitHub n’est plus en attente. Vérifie la PR."
-            );
-            // Omitting event creates an empty PENDING review. Never send text
-            // before a private review ID is known, even on the first draft.
-            let data = graphql(
-                START,
-                json!({"input":{
-                    "pullRequestId":snapshot.pull_id, "commitOID":head
-                }}),
-                || Ok(()),
-            )?;
-            PendingReview::parse(
-                &data["addPullRequestReview"]["pullRequestReview"],
-                snapshot.author_id,
-                head,
-            )?
-        }
-    };
+    let review = review_for_write(&pull, previous.is_none())?;
     let before = || before_send(review.author_id);
     let value = if let Some(previous) = previous {
         let current = review.linked(draft, previous)?;
@@ -580,6 +659,59 @@ mod tests {
             }),
         );
         Ok(review)
+    }
+
+    #[test]
+    fn summary_updates_only_the_body_including_when_clearing_it() -> Result<()> {
+        let review = review()?;
+        let mut current = SummaryRef::from(&review);
+        assert_eq!(
+            current.change(None, "one\n\ntwo")?,
+            Some(json!({"input":{"pullRequestReviewId":"PRR","body":"one\n\ntwo"}}))
+        );
+        current.body = "one\n\ntwo".into();
+        assert_eq!(
+            current.change(Some(&current), "")?,
+            Some(json!({"input":{"pullRequestReviewId":"PRR","body":""}}))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn summary_never_adopts_an_unlinked_body_or_overwrites_a_remote_edit() -> Result<()> {
+        let mut current = SummaryRef::from(&review()?);
+        let previous = current.clone();
+        current.body = "message from GitHub".into();
+        assert!(current.change(None, &current.body).is_err());
+        assert!(current.change(None, "").is_err());
+        assert!(current.change(Some(&previous), "").is_err());
+        assert!(current.change(Some(&previous), "local edit").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lost_body_update_is_idempotent_only_for_the_same_review_and_account() -> Result<()> {
+        let mut current = SummaryRef::from(&review()?);
+        let previous = current.clone();
+        current.body = "new text".into();
+        assert!(current.change(Some(&previous), "new text")?.is_none());
+        for other in [
+            SummaryRef {
+                id: "another".into(),
+                ..previous.clone()
+            },
+            SummaryRef {
+                database_id: 1,
+                ..previous.clone()
+            },
+            SummaryRef {
+                author_id: 5,
+                ..previous.clone()
+            },
+        ] {
+            assert!(current.change(Some(&other), "new text").is_err());
+        }
+        Ok(())
     }
 
     #[test]

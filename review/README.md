@@ -52,13 +52,23 @@ Sign in with GitHub CLI using `gh auth login --hostname github.com`. Check the a
 
 - **Commenter** sends only the checked drafts and any general message. At least one is required. This leaves your approval status unchanged.
 - **Approuver** allows a decision with or without comments or a general message.
-- **Demander des modifications** requires a general message, even when you select inline comments. On your own pull requests you can only comment.
+- **Demander des modifications** requires a general message. A selected general comment in a pending GitHub review counts toward this requirement. On your own pull requests you can only comment.
 
 Use the right side of a single diff hunk for an inline comment or a multi-line suggestion. If GitHub omits a patch or the selected range is outside the diff, the draft stays local. Use the general message for feedback about other lines. Zed Review checks the account and both revisions before sending. If the branch changes, open the URL again to review the new revision.
 
 **GitHub sends all comments in a pending review together.** To leave one out, use **−** on its card first. Zed Review checks the account, review, revision, full list of comments and text before submitting. If the pending review contains an extra comment or an existing summary from the website, submission stops. Check the pending review on GitHub. A private comment created elsewhere stays separate from your local cards.
 
-The decision and optional final message go with the pending review. GitHub has one review summary, so independent general comments and the final message stay local until you send. Selected general comments are sent separately. If there are no linked drafts, individual publications and the [GitHub review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request) use the existing direct workflow. A failed comment stops the remaining sends and the decision. A confirmed rejection lets you retry. If the outcome is unknown, check the pull request before taking further action. To edit a published general message, open the code actions on the first line of a source file.
+### Draft a review summary
+
+In 0.7.0 and later, open **Envoyer la revue… → + Commentaire général**. Write your comment, leave **Démarrer une revue** or **Ajouter à la revue** checked and save. You can also use **Ajouter un commentaire général…** from the code actions in a source file.
+
+GitHub provides a single private summary for a pending review. Zed Review keeps a separate local copy of each general comment and joins them in the order you added them, with a Markdown horizontal rule between comments. The summary and your inline drafts share the same pending review. The optional **Message final** is appended only when you submit.
+
+- **Modifier** edits one section. **−** removes that section from GitHub and keeps the local copy. **+** adds it back. Removing the last section clears the summary without deleting the pending review or its inline comments.
+- Submit from Zed Review. [GitHub users report](https://github.com/orgs/community/discussions/213044) that the website can show an empty summary for a draft created through the API and clear it on submission. Zed Review sends the complete Markdown when you submit. A summary written independently on GitHub is left untouched.
+- To correct a published section, use the code actions on the first line of a source file. Zed Review updates the shared summary and preserves the other sections. If the remote text has changed, it keeps your correction locally.
+
+Without a linked pending review, direct publication and sending a selection of local drafts retain the existing workflow. If a send fails, previously sent comments remain published. Check the PR before retrying an uncertain send.
 
 ## Import drafts
 

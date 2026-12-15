@@ -1,6 +1,6 @@
 //! Display-only views. The draft's original Markdown remains the only input
 //! to editing, saving and publication.
-use super::{Draft, Review, appearance, formatting};
+use super::{Draft, Review, Target, appearance, formatting};
 use eframe::egui::Color32;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,8 @@ pub(super) struct DraftBadge {
     pub synced: bool,
     #[serde(default)]
     pub linked: bool,
+    #[serde(default)]
+    pub general: bool,
 }
 
 impl DraftBadge {
@@ -78,6 +80,7 @@ impl DraftBadge {
             label: draft.status(&review.link).into(),
             synced: review.remote_draft(draft),
             linked: Self::linked_to_review(review, draft),
+            general: matches!(draft.target, Some(Target::General)),
         }
     }
 

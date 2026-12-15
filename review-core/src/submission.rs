@@ -1,4 +1,5 @@
-//! Only the final action sends the selection to the LSP for validation and publication.
+//! Only an explicit Send action authorizes publication. Other actions switch
+//! between native windows without losing the user's unfinished review.
 use super::{Decision, Review, batch, card::DraftBadge, source::Provider};
 use crate::appearance::{
     self, ACCENT, AMBER, BORDER, CANVAS, INK, MUTED, SIDEBAR, SURFACE, WARN, semibold,
@@ -11,9 +12,10 @@ use eframe::egui::{
     vec2,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize)]
 struct Item {
@@ -23,7 +25,59 @@ struct Item {
     body: String,
     badge: DraftBadge,
     #[serde(default)]
+    in_review: bool,
+    #[serde(default)]
     checked: bool,
+}
+
+impl Item {
+    fn general_controls(
+        &mut self,
+        ui: &mut Ui,
+        label: LayoutJob,
+        provider: Provider,
+    ) -> Option<Action> {
+        let (symbol, hint) = match (self.in_review, provider) {
+            (true, _) if !self.badge.linked => (
+                "−",
+                "Retirer de la revue et conserver le brouillon en local.",
+            ),
+            (true, Provider::GitHub) => (
+                "−",
+                "Retirer uniquement ce commentaire du résumé GitHub et le garder en local.",
+            ),
+            (true, Provider::GitLab) => {
+                ("−", "Retirer le brouillon de GitLab et le garder en local.")
+            }
+            (false, Provider::GitHub) => {
+                ("+", "Ajouter au résumé Markdown privé de la revue GitHub.")
+            }
+            (false, Provider::GitLab) => {
+                ("+", "Ajouter à la revue comme brouillon privé sur GitLab.")
+            }
+        };
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), ui.spacing().interact_size.y),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                let toggle = ui
+                    .button(RichText::new(symbol).font(semibold(16.)))
+                    .on_hover_text(hint);
+                let edit = ui.button("Modifier");
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.checkbox(&mut self.checked, label)
+                });
+                if toggle.clicked() {
+                    Some(Action::Toggle(self.id.clone(), !self.in_review))
+                } else if edit.clicked() {
+                    Some(Action::Edit(self.id.clone()))
+                } else {
+                    None
+                }
+            },
+        )
+        .inner
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -34,11 +88,25 @@ struct Content {
     drafts: Vec<Item>,
     last_decision: Option<String>,
     uncertain: bool,
+    #[serde(default)]
+    resume: Option<(Decision, String)>,
 }
 
 impl Content {
     fn github_review(&self) -> bool {
         self.provider == Provider::GitHub && self.drafts.iter().any(|item| item.badge.linked)
+    }
+
+    fn github_summary(&self) -> bool {
+        self.github_review()
+            && self
+                .drafts
+                .iter()
+                .any(|item| item.badge.general && item.checked)
+    }
+
+    fn needs_final_message(&self, decision: Decision) -> bool {
+        decision.requires_summary(self.provider) && !self.github_summary()
     }
 
     fn excludes_github_draft(&self) -> bool {
@@ -57,6 +125,88 @@ pub(super) struct Selection {
     pub(super) summary: String,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(super) enum Action {
+    Send(Selection),
+    NewGeneral,
+    Edit(String),
+    Toggle(String, bool),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Reply {
+    action: Action,
+    unfinished: Option<Selection>,
+}
+
+struct Saved {
+    run_id: String,
+    head: String,
+    decision: Decision,
+    summary: String,
+    changes: HashMap<String, bool>,
+}
+
+#[derive(Default, Clone)]
+pub(super) struct Form(Arc<Mutex<Option<Saved>>>);
+
+impl Form {
+    fn saved(&self) -> std::sync::MutexGuard<'_, Option<Saved>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn clear(&self) {
+        *self.saved() = None;
+    }
+
+    fn restore(&self, run_id: &str, content: &mut Content) {
+        let saved = self.saved();
+        if let Some(saved) = saved
+            .as_ref()
+            .filter(|saved| saved.run_id == run_id && saved.head == content.head)
+        {
+            content.resume = Some((saved.decision, saved.summary.clone()));
+            for item in &mut content.drafts {
+                if let Some(checked) = saved.changes.get(&item.id) {
+                    item.checked = *checked;
+                }
+            }
+        }
+    }
+
+    fn remember(&self, run_id: String, content: &Content, reply: &Reply) -> Result<()> {
+        let selection = match &reply.action {
+            Action::Send(selection) => selection,
+            _ => reply
+                .unfinished
+                .as_ref()
+                .context("Sélection de revue manquante.")?,
+        };
+        let selected = selection.ids.iter().collect::<HashSet<_>>();
+        let mut changes = HashMap::new();
+        for item in &content.drafts {
+            let checked = selected.contains(&item.id);
+            if checked != item.in_review {
+                changes.insert(item.id.clone(), checked);
+            }
+        }
+        // An explicit edit or +/- must take precedence over a temporary checkmark.
+        if let Action::Edit(id) | Action::Toggle(id, _) = &reply.action {
+            changes.remove(id);
+        }
+        *self.saved() = Some(Saved {
+            run_id,
+            head: content.head.clone(),
+            summary: selection.summary.clone(),
+            decision: selection.decision,
+            changes,
+        });
+        Ok(())
+    }
+}
+
 impl Decision {
     pub(super) fn requires_summary(self, provider: Provider) -> bool {
         provider == Provider::GitHub && self == Self::RequestChanges
@@ -70,6 +220,7 @@ fn content_for_review(review: &Review) -> Result<Content> {
     let mut seen = HashSet::new();
     let mut content = Content {
         provider,
+        resume: None,
         url: review.url.clone(),
         head: review.head.clone(),
         last_decision: review
@@ -99,17 +250,33 @@ fn content_for_review(review: &Review) -> Result<Content> {
                 destination: draft.destination.clone(),
                 body: draft.body.clone(),
                 badge: DraftBadge::for_review(review, draft),
+                in_review: review.in_review(draft),
                 checked: review.in_review(draft),
             })
             .collect(),
     };
     // Keep the list stable while the reviewer checks and unchecks items.
-    content.drafts.sort_by_key(|draft| !draft.checked);
+    content.drafts.sort_by_cached_key(|draft| {
+        let position = review
+            .link
+            .github_summary
+            .as_ref()
+            .and_then(|summary| summary.position(&draft.id))
+            .unwrap_or(usize::MAX);
+        (!draft.badge.general, position, !draft.checked)
+    });
     Ok(content)
 }
 
-pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -> Result<()> {
-    let content = content_for_review(review)?;
+pub(super) fn open(
+    review: &Review,
+    events: Sender<Result<Option<Action>>>,
+    form: &Form,
+) -> Result<()> {
+    let mut content = content_for_review(review)?;
+    let run_id = review.link.run_id.clone();
+    let form = form.clone();
+    form.restore(&run_id, &mut content);
     let mut child = Command::new(std::env::current_exe()?)
         .arg("--zed-submit")
         .current_dir(&review.folder)
@@ -118,7 +285,7 @@ pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -
         .spawn()
         .context("Impossible d’ouvrir la fenêtre d’envoi de la revue.")?;
     std::thread::spawn(move || {
-        let exchange = || -> Result<Option<Selection>> {
+        let exchange = || -> Result<Option<Action>> {
             let sent = child
                 .stdin
                 .take()
@@ -131,11 +298,16 @@ pub(super) fn open(review: &Review, events: Sender<Result<Option<Selection>>>) -
                 "La fenêtre d’envoi s’est interrompue."
             );
             if output.stdout.is_empty() {
+                form.clear();
                 return Ok(None);
             }
-            Ok(Some(serde_json::from_slice(&output.stdout)?))
+            let reply: Reply = serde_json::from_slice(&output.stdout)?;
+            form.remember(run_id, &content, &reply)?;
+            Ok(Some(reply.action))
         };
-        let _ = events.send(exchange());
+        if events.send(exchange()).is_err() {
+            eprintln!("Connexion à Zed interrompue.");
+        }
     });
     Ok(())
 }
@@ -153,7 +325,11 @@ pub(super) fn run() -> Result<()> {
         io::stdin().read_line(&mut line)? > 0,
         "Connexion à Zed interrompue."
     );
-    let content: Content = serde_json::from_str(&line)?;
+    let mut content: Content = serde_json::from_str(&line)?;
+    let (decision, summary) = content
+        .resume
+        .take()
+        .unwrap_or((Decision::Comment, String::new()));
     eframe::run_native(
         "Envoyer la revue · Zed Review",
         eframe::NativeOptions {
@@ -169,8 +345,9 @@ pub(super) fn run() -> Result<()> {
             appearance::install(&cc.egui_ctx);
             Ok(Box::new(Submission {
                 content,
-                decision: Decision::Comment,
-                summary: String::new(),
+                decision,
+                summary,
+                management: None,
                 error: String::new(),
             }))
         }),
@@ -183,6 +360,7 @@ struct Submission {
     decision: Decision,
     summary: String,
     error: String,
+    management: Option<Action>,
 }
 
 impl Submission {
@@ -258,8 +436,11 @@ impl Submission {
         let help = match self.decision {
             Decision::Comment => "Publier les commentaires sans changer le statut de la revue.",
             Decision::Approve => "Approuver cette version avec ou sans commentaire.",
+            Decision::RequestChanges if self.content.github_summary() => {
+                "Le résumé de la revue GitHub accompagne ta demande de modifications."
+            }
             Decision::RequestChanges if provider == Provider::GitHub => {
-                "GitHub exige un commentaire général pour demander des modifications."
+                "Ajoute un message final pour demander des modifications sur GitHub."
             }
             Decision::RequestChanges => {
                 "Demander des modifications sur GitLab avant de fusionner la MR."
@@ -269,18 +450,25 @@ impl Submission {
         ui.horizontal(|ui| {
             let total = self.content.drafts.len();
             let count = self.selected_count();
-            appearance::title(ui, "Brouillons dans la revue", 15.);
+            appearance::title(ui, "Brouillons", 15.);
             ui.label(
                 RichText::new(format!("{count} sur {total}"))
                     .font(semibold(14.))
                     .color(ACCENT),
             );
-            if count < total && ui.available_width() > 455. && !self.content.excludes_github_draft()
+            if count < total && ui.available_width() > 680. && !self.content.excludes_github_draft()
             {
                 ui.colored_label(MUTED, "Seuls les brouillons cochés seront publiés.");
             }
-            if total > 0 {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .button(RichText::new("+ Commentaire général").font(semibold(13.)))
+                    .on_hover_text("Rédiger un brouillon sans l’associer à une ligne de code.")
+                    .clicked()
+                {
+                    self.management = Some(Action::NewGeneral);
+                }
+                if total > 0 {
                     let all = count == total;
                     if ui
                         .button(if all {
@@ -294,8 +482,8 @@ impl Submission {
                             item.checked = !all;
                         }
                     }
-                });
-            }
+                }
+            });
         });
     }
 
@@ -310,7 +498,33 @@ impl Submission {
             .id_salt("drafts")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let mut general = false;
                 for item in &mut self.content.drafts {
+                    if general != item.badge.general {
+                        general = item.badge.general;
+                        if general && self.content.provider == Provider::GitHub {
+                            ui.horizontal(|ui| {
+                                appearance::title(ui, "Commentaires généraux", 14.);
+                                ui.label(
+                                    RichText::new(
+                                        "Les brouillons GitHub partagent un résumé Markdown privé.",
+                                    )
+                                    .size(12.)
+                                    .color(MUTED),
+                                );
+                            });
+                        } else {
+                            appearance::title(
+                                ui,
+                                if general {
+                                    "Commentaires généraux"
+                                } else {
+                                    "Autres commentaires"
+                                },
+                                14.,
+                            );
+                        }
+                    }
                     let color = item.badge.color();
                     let (fill, stroke) = if item.checked {
                         (color.gamma_multiply(0.10), color)
@@ -332,12 +546,20 @@ impl Submission {
                                 TextFormat::simple(semibold(12.), color),
                             );
                             label.append(&item.title, 14., TextFormat::simple(semibold(14.), INK));
-                            label.append(
-                                &item.destination,
-                                16.,
-                                TextFormat::simple(FontId::monospace(13.), MUTED),
-                            );
-                            ui.checkbox(&mut item.checked, label);
+                            if general {
+                                if let Some(action) =
+                                    item.general_controls(ui, label, self.content.provider)
+                                {
+                                    self.management = Some(action);
+                                }
+                            } else {
+                                label.append(
+                                    &item.destination,
+                                    16.,
+                                    TextFormat::simple(FontId::monospace(13.), MUTED),
+                                );
+                                ui.checkbox(&mut item.checked, label);
+                            }
                             // Render the literal payload, including links, HTML comments
                             // and code fences, without fetching embedded Markdown images.
                             ui.indent(&item.id, |ui| {
@@ -350,13 +572,20 @@ impl Submission {
 
     fn footer(&mut self, ui: &mut Ui) -> (bool, bool) {
         let provider = self.content.provider;
-        let required = self.decision.requires_summary(provider);
+        let github_summary = self.content.github_summary();
+        let required = self.content.needs_final_message(self.decision);
         ui.horizontal(|ui| {
-            appearance::title(ui, "Commentaire général", 14.);
+            appearance::title(ui, "Message final", 14.);
             if required {
                 ui.colored_label(AMBER, "Obligatoire");
             } else {
                 ui.colored_label(MUTED, "Facultatif");
+            }
+            if github_summary {
+                ui.colored_label(
+                    MUTED,
+                    "Ajouté à la fin du résumé Markdown uniquement à l’envoi.",
+                );
             }
         });
         Frame::new()
@@ -375,6 +604,8 @@ impl Submission {
                                 .frame(Frame::NONE)
                                 .hint_text(if required {
                                     "Explique les modifications que tu demandes…".to_owned()
+                                } else if github_summary {
+                                    "Compléter le résumé privé de la PR…".to_owned()
                                 } else {
                                     format!(
                                         "Écrire un message pour l’ensemble de la {}…",
@@ -382,7 +613,7 @@ impl Submission {
                                     )
                                 })
                                 .desired_width(f32::INFINITY)
-                                .desired_rows(3),
+                                .desired_rows(2),
                         );
                     });
             });
@@ -390,20 +621,24 @@ impl Submission {
             ui.colored_label(WARN, &self.error);
         }
         let has_summary = !self.summary.trim().is_empty();
-        let count = self.selected_count() + usize::from(has_summary);
+        let count = self.selected_count() + usize::from(has_summary && !github_summary);
         let missing_summary = required && !has_summary;
         let incomplete = self.content.excludes_github_draft();
         let github_review = self.content.github_review();
-        if github_review {
+        if github_review && !incomplete {
             ui.colored_label(
-                if incomplete { AMBER } else { MUTED },
-                "GitHub publie ensemble tous les brouillons de la revue en attente.",
+                MUTED,
+                if github_summary {
+                    "Envoie toute la revue depuis Zed. Le site GitHub peut omettre le résumé privé."
+                } else {
+                    "GitHub publie ensemble tous les brouillons de la revue en attente."
+                },
             );
         }
         if incomplete {
             ui.colored_label(
                 AMBER,
-                "Recoche les brouillons GitHub ou utilise « − » sur leurs cartes pour les garder en local.",
+                "GitHub publie les brouillons ensemble. Coche-les ou utilise « − » pour les garder en local.",
             );
         }
         let valid =
@@ -424,11 +659,13 @@ impl Submission {
                     let help = if incomplete {
                         "Un brouillon de la revue GitHub est décoché.".to_owned()
                     } else if missing_summary {
-                        "Explique ta demande dans le commentaire général.".to_owned()
+                        "Explique ta demande dans le message final.".to_owned()
                     } else if !valid {
-                        "Coche un brouillon ou écris un commentaire général.".to_owned()
+                        "Coche un brouillon ou écris un message final.".to_owned()
                     } else if count == 0 {
                         format!("Envoi immédiat sur {} · Décision seule", provider.name())
+                    } else if github_summary && has_summary {
+                        format!("GitHub · {} + message final", batch::count(count))
                     } else {
                         format!(
                             "Envoi immédiat sur {} · {}",
@@ -466,7 +703,7 @@ impl eframe::App for Submission {
             .show(ui, |ui| self.drafts(ui));
         if escape || cancel {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if send {
+        } else if send || self.management.is_some() {
             let selected = Selection {
                 ids: self
                     .content
@@ -478,7 +715,17 @@ impl eframe::App for Submission {
                 decision: self.decision,
                 summary: self.summary.clone(),
             };
-            match write_line(io::stdout().lock(), &selected) {
+            let reply = match self.management.take() {
+                Some(action) => Reply {
+                    action,
+                    unfinished: Some(selected),
+                },
+                None => Reply {
+                    action: Action::Send(selected),
+                    unfinished: None,
+                },
+            };
+            match write_line(io::stdout().lock(), &reply) {
                 Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
                 Err(error) => self.error = format!("Connexion à Zed interrompue. {error}"),
             }
@@ -567,6 +814,84 @@ mod tests {
     }
 
     #[test]
+    fn managing_a_draft_and_retrying_keep_the_unpublished_message_for_this_revision() -> Result<()>
+    {
+        let mut review = sample_review(Provider::GitHub, "https://github.com/acme/demo/pull/42");
+        let content = content_for_review(&review)?;
+        let form = Form::default();
+        let selection = || Selection {
+            ids: vec!["added".into()],
+            decision: Decision::RequestChanges,
+            summary: "Message **final**".into(),
+        };
+        for reply in [
+            Reply {
+                action: Action::NewGeneral,
+                unfinished: Some(selection()),
+            },
+            Reply {
+                action: Action::Send(selection()),
+                unfinished: None,
+            },
+        ] {
+            form.remember("run".into(), &content, &reply)?;
+            let mut restored = content_for_review(&review)?;
+            form.restore("run", &mut restored);
+            assert_eq!(
+                restored.resume,
+                Some((Decision::RequestChanges, selection().summary))
+            );
+            assert!(
+                restored
+                    .drafts
+                    .iter()
+                    .any(|draft| draft.id == "added" && draft.checked)
+            );
+        }
+        let mut elsewhere = content_for_review(&review)?;
+        form.restore("other", &mut elsewhere);
+        assert!(elsewhere.resume.is_none());
+        review.head = "new".into();
+        let mut next = content_for_review(&review)?;
+        form.restore("run", &mut next);
+        assert!(next.resume.is_none());
+        form.clear();
+        assert!(form.saved().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn github_generals_follow_summary_order_and_replace_the_required_final_message() -> Result<()> {
+        let mut review = sample_review(Provider::GitHub, "https://github.com/acme/demo/pull/42");
+        review
+            .link
+            .pending
+            .extend(["imported".into(), "added".into()]);
+        assert!(content_for_review(&review)?.needs_final_message(Decision::RequestChanges));
+        review.link.github_summary = Some(serde_json::from_value(serde_json::json!({
+            "reference": {"id": "review", "database_id": 9, "author_id": 7, "body": "Texte\n\n---\n\nTexte"},
+            "parts": [{"id": "added", "body": "Texte"}, {"id": "imported", "body": "Texte"}]
+        }))?);
+        let dialog = content_for_review(&review)?;
+        assert!(!dialog.needs_final_message(Decision::RequestChanges));
+        assert_eq!(
+            dialog
+                .drafts
+                .iter()
+                .map(|draft| draft.id.as_str())
+                .collect::<Vec<_>>(),
+            ["added", "imported"]
+        );
+        assert!(
+            dialog
+                .drafts
+                .iter()
+                .all(|draft| draft.badge.general && draft.badge.synced)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn github_requires_every_linked_draft_even_with_local_edits() -> Result<()> {
         let mut review = sample_review(Provider::GitHub, "https://github.com/acme/demo/pull/42");
         let draft = review
@@ -596,10 +921,18 @@ mod tests {
         review.link.pending.insert("added".into());
         let mut dialog = content_for_review(&review)?;
         assert!(!dialog.excludes_github_draft());
+        assert!(dialog.needs_final_message(Decision::RequestChanges));
+        let general = dialog
+            .drafts
+            .iter_mut()
+            .find(|draft| draft.badge.general)
+            .context("missing general draft")?;
+        general.checked = true;
+        assert!(!dialog.needs_final_message(Decision::RequestChanges));
         let item = dialog
             .drafts
             .iter_mut()
-            .find(|draft| draft.checked)
+            .find(|draft| draft.badge.linked)
             .context("missing checked draft")?;
         assert_eq!(item.badge.color(), BLUE);
         assert_eq!(item.badge.label, "Brouillon GitHub");

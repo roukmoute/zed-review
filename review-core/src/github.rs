@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 
 mod drafts;
 pub(super) mod submission;
+pub(super) mod summary;
 pub(super) use drafts::{DraftNote, delete_draft, find_draft, list_drafts, save_draft};
 
 type Hunks = BTreeMap<String, Vec<RangeInclusive<u32>>>;
@@ -273,6 +274,11 @@ impl PullRequest {
         // Retrying an edit after a lost response must not create another note.
         if verify_body(&note, &draft.body).is_ok() {
             return Ok(());
+        }
+        if draft.id.starts_with("summary-") {
+            verify_body(&note, &publication.body).context(
+                "Le résumé de la revue a changé sur GitHub. Vérifie la PR avant de le remplacer.",
+            )?;
         }
         let response = send(method, &endpoint, &json!({"body":draft.body}), before)?;
         ensure!(

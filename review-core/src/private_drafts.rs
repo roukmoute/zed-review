@@ -19,6 +19,11 @@ impl Review {
     pub(super) fn has_private_note(&self, draft: &Draft) -> bool {
         self.link.gitlab_drafts.contains_key(&draft.id)
             || self.link.github_drafts.contains_key(&draft.id)
+            || self
+                .link
+                .github_summary
+                .as_ref()
+                .is_some_and(|summary| summary.includes(draft))
             || self.link.draft_creations.contains_key(&draft.id)
     }
 
@@ -26,9 +31,9 @@ impl Review {
         self.available(draft)
             && match self.provider {
                 Some(Provider::GitLab) => true,
-                // GitHub has one summary for the whole review. Independent
-                // general comments cannot be stored there without overwriting it.
-                Some(Provider::GitHub) => matches!(draft.target, Some(Target::Inline { .. })),
+                Some(Provider::GitHub) => {
+                    matches!(draft.target, Some(Target::Inline { .. } | Target::General))
+                }
                 None => false,
             }
     }
@@ -43,6 +48,11 @@ impl Review {
                 .gitlab_drafts
                 .get(&draft.id)
                 .is_some_and(|note| note.body == draft.body),
+            Some(Provider::GitHub) if draft.target == Some(Target::General) => self
+                .link
+                .github_summary
+                .as_ref()
+                .is_some_and(|summary| summary.synced(draft)),
             Some(Provider::GitHub) => self
                 .link
                 .github_drafts
@@ -63,6 +73,9 @@ impl Review {
             current.needs_sync(expected, include),
             "Ce brouillon a changé de statut."
         );
+        if current.provider == Some(Provider::GitHub) && expected.target == Some(Target::General) {
+            return current.sync_summary(&[expected], include);
+        }
         current.recover_creation(expected)?;
         if include {
             current.save_private(expected)
@@ -292,6 +305,9 @@ impl Review {
     pub(super) fn refresh_private(folder: &Path) -> Result<()> {
         let _lock = engine::acquire_review(folder)?;
         let mut review = Self::load(folder)?;
+        if review.provider == Some(Provider::GitHub) {
+            review.refresh_summary()?;
+        }
         if review.link.gitlab_drafts.is_empty() && review.link.github_drafts.is_empty() {
             return Ok(());
         }

@@ -45,7 +45,11 @@ def respond(home, actor_id):
             assert review and review["state"] == "PENDING"
             comments = review["comments"]
             parent = dict(id=review["id"], state=review["state"])
-            if operation == "addPullRequestReviewThread":
+            if operation == "updatePullRequestReview":
+                assert fields["pullRequestReviewId"] == review["id"]
+                review["body"] = fields["body"]
+                result = dict(pullRequestReview=review)
+            elif operation == "addPullRequestReviewThread":
                 assert fields["pullRequestReviewId"] == review["id"]
                 number = max((int(c["fullDatabaseId"]) for c in comments), default=4_499_999_999) + 1
                 note = dict(id=f"PRC{number}", fullDatabaseId=str(number), state="PENDING",
@@ -64,8 +68,8 @@ def respond(home, actor_id):
                 comments.remove(note)
                 result = dict(pullRequestReview=review, pullRequestReviewComment=dict(id=note["id"]))
         store.write_text(json.dumps(review))
-        lost = home / "lose-thread-response"
-        if operation == "addPullRequestReviewThread" and lost.exists():
+        lost = home / f"lose-{operation}-response"
+        if lost.exists():
             lost.unlink()
             sys.exit(1)
         data = {operation: result}

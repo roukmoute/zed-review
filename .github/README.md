@@ -77,13 +77,15 @@ By default a local review compares HEAD with its first parent. An independent ch
 2. Write a comment, try **Suggestion** or preview the Markdown. **Ctrl+S** (**Cmd+S** on macOS) saves according to the review checkbox. Click the pencil on a card to edit it.
 3. Reopen the library and choose **Copier en Markdown** to copy the review. The command line also supports `--list`, `--open ID` and `--export ID`.
 4. On a GitHub PR or GitLab MR, leave **Démarrer une revue** or **Ajouter à la revue** checked and save a comment on the diff. The amber **Brouillon local** turns blue (**Brouillon GitHub** or **Brouillon GitLab**) when the service confirms the private save. Click the square plus on an imported or local comment to send it privately. The square minus removes its private copy from the service and keeps it locally.
-5. **Terminer la revue…** saves the current draft and opens the same chooser as **Envoyer la revue…** in the toolbar. Included drafts appear first, already checked. Choose **Commenter**, **Approuver** or **Demander des modifications**. Only the final send button publishes this selection. Cancel to continue later.
+5. **Terminer la revue…** saves the current draft and opens the same chooser as **Envoyer la revue…** in the toolbar. Included drafts are already checked. Choose **Commenter**, **Approuver** or **Demander des modifications**. Only the final send button publishes this selection. Cancel to continue later.
+
+For feedback on the whole PR, open **Envoyer la revue… → + Commentaire général**. Leave the review box checked to save privately. Zed Review combines general comments into one [GitHub review summary](../review/README.md#draft-a-review-summary) in the order you add them and keeps each local copy editable. Use **Modifier**, **+** and **−** to manage individual sections. Submit from Zed Review because GitHub’s web form can omit the draft summary.
 
 To keep a draft separate, uncheck the review option and save. **Publier sur GitHub** and **Publier sur GitLab** send a single comment immediately when available. GitLab lets you leave unchecked drafts in the MR. GitHub sends the entire pending review together, so use the square minus to keep any comments for later before sending. Zed Review stops if it finds an extra comment or summary on GitHub. Published cards stay visible in green. To correct one, click the pencil and then **Mettre à jour**.
 
 ![GitHub review dialog with one selected draft and a request for changes](../review/github.png)
 
-On GitHub, include a general message when requesting changes. You can approve without a message. On your own pull requests, choose **Commenter**. Zed Review sends the selected comments one by one before submitting the decision. If a send fails, previously sent comments remain published.
+On GitHub, include a general message when requesting changes. You can approve without a message. On your own pull requests, choose **Commenter**. On GitHub the pending review, summary and decision are submitted together. If a send fails, previously sent comments remain published.
 
 See the [review guide](../review/README.md) for data locations, import format, installation from source and tests.
 

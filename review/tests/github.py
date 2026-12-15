@@ -63,36 +63,101 @@ else:
 '''
 
 
-def toggle_general(binary, folder, env):
-    with server(binary, folder, env) as (send, read, _):
-        initial = read()["params"]["diagnostics"]
-        # Unanchored comments have actions on line one but no dedicated diagnostic.
-        for index, include in enumerate((True, False)):
+def expect_toggle_error(send, read, command):
+    send("workspace/executeCommand", command, 3)
+    while True:
+        message = read()
+        if message.get("method") == "window/showMessage":
+            assert message["params"]["type"] == 1, message
+            return
+
+
+def general_drafts(binary, folder, env, home, run, first, second):
+    pending = home / "pending.json"
+    original = json.loads(pending.read_text())
+    assert original["state"] == "PENDING" and not original["body"] and original["comments"]
+    state_file = folder / "zed.json"
+    inline_id, = json.loads(state_file.read_text())["pending"]
+    expected = []
+
+    def check_body(body, *included):
+        assert json.loads(pending.read_text()) == dict(original, body=body)
+        state = json.loads(state_file.read_text())
+        assert set(state["pending"]) == {inline_id, *included} and not state["receipts"]
+        assert run("--export", folder.name).count("Brouillon GitHub") == 1 + len(included)
+        expected.append(["updatePullRequestReview", dict(pullRequestReviewId=original["id"], body=body)])
+
+    def toggle(comment, include, expect_error=False):
+        with server(binary, folder, env) as (send, read, _):
+            initial = read()["params"]["diagnostics"]
+            # Unanchored comments have actions on line one but no dedicated diagnostic.
             send("textDocument/codeAction", {
                 "textDocument": {"uri": (folder / "checkout/invoice.js").as_uri()},
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
-                "context": {"diagnostics": []}}, index * 2 + 2)
+                "context": {"diagnostics": []}}, 2)
             command, = (a["command"] for a in read()["result"]
-                        if a["command"]["command"] == "zed-review.togglePending" and "Résumé" in a["title"])
+                        if a["command"]["command"] == "zed-review.togglePending"
+                        and a["title"].endswith(comment["title"]))
             _, draft_id, flag = command["arguments"]
-            assert flag == include and "privé" not in command["title"]
-            assert execute_toggle(send, read, command, index * 2 + 3) == initial
-            state = json.loads((folder / "zed.json").read_text())
-            assert state.get("pending", []) == ([draft_id] if include else [])
+            assert flag == include and "GitHub" in command["title"]
+            if expect_error:
+                expect_toggle_error(send, read, command)
+            else:
+                assert execute_toggle(send, read, command, 3) == initial
+            return draft_id
+
+    def check_conflict(include):
+        previous = pending.read_bytes()
+        selected = json.loads(state_file.read_text())["pending"]
+        external = dict(original, body="Résumé saisi directement dans GitHub.")
+        pending.write_text(json.dumps(external))
+        toggle(first, include, expect_error=True)
+        assert json.loads(pending.read_text()) == external
+        assert json.loads(state_file.read_text())["pending"] == selected
+        pending.write_bytes(previous)
+
+    check_conflict(True)
+    lost = home / "lose-updatePullRequestReview-response"
+    lost.touch()
+    toggle(first, True, expect_error=True)
+    assert not lost.exists() and json.loads(pending.read_text()) == dict(original, body=first["body"])
+    assert json.loads(state_file.read_text())["pending"] == [inline_id]
+    writes = (home / "mutations").read_bytes()
+    first_id = toggle(first, True)
+    assert (home / "mutations").read_bytes() == writes
+    check_body(first["body"], first_id)
+    second_id = toggle(second, True)
+    check_body(first["body"] + "\n\n---\n\n" + second["body"], first_id, second_id)
+    assert run("--prepare-only", URL) == str(folder)
+    corrected = "Ajoute un test pour `invoice.js`."
+    with server(binary, folder, env) as (send, read, _):
+        initial = read()["params"]["diagnostics"]
+        save_markdown(send, folder, {"draftId": first_id}, corrected)
+        # Local save and remote acknowledgement reload the same inline diagnostics.
+        for _ in range(2):
+            message = read()
+            assert message["method"] == "textDocument/publishDiagnostics", message
+            assert message["params"]["diagnostics"] == initial
+    check_body(corrected + "\n\n---\n\n" + second["body"], first_id, second_id)
+
+    check_conflict(False)
+    toggle(first, False)
+    check_body(second["body"], second_id)
+    toggle(second, False)
+    check_body("")
+    assert not (home / "writes").exists()
+    exported = run("--export", folder.name)
+    assert corrected in exported and first["body"] not in exported and second["body"] in exported
+    return expected
 
 
 def recover_draft(binary, folder, env, home):
-    lost = home / "lose-thread-response"
+    lost = home / "lose-addPullRequestReviewThread-response"
     lost.touch()
     with server(binary, folder, env) as (send, read, _):
         card = read()["params"]["diagnostics"][0]["data"]
-        send("workspace/executeCommand", {"command": "zed-review.togglePending",
-             "arguments": [card["runId"], card["draftId"], True]}, 2)
-        while True:
-            message = read()
-            if message.get("method") == "window/showMessage":
-                assert message["params"]["type"] == 1, message
-                break
+        expect_toggle_error(send, read, {"command": "zed-review.togglePending",
+                            "arguments": [card["runId"], card["draftId"], True]})
     state = json.loads((folder / "zed.json").read_text())
     assert not lost.exists() and card["draftId"] in state["draft_creations"]
     assert not state.get("pending") and not state["receipts"]
@@ -130,8 +195,11 @@ def exercise(binary, home):
     first = dict(body="La remise peut dépasser le total.", path="invoice.js", start=5, end=6)
     outside = dict(body="Cette ligne est hors diff.", path="invoice.js", start=1, end=1)
     general = dict(title="Résumé", body="La facture manque de tests.")
+    # A horizontal rule inside one comment must survive editing its neighbour.
+    detail = dict(title="Précision", body="Vérifie **aussi** la devise.\n\n---\n\n- EUR\n- USD")
+    # Select general before detail, independently of their order in the import.
     packet = dict(version=1, repository=str(demo / "checkout"), github_url=URL,
-                  base=session["base"], head=session["head"], comments=[first, outside, general])
+                  base=session["base"], head=session["head"], comments=[first, outside, detail, general])
     payload = home / "input.json"
     for extra in (dict(gitlab_url="https://gitlab.example/team/project/-/merge_requests/42"),
                   dict(comments=[dict(body="Réponse", discussion="a" * 40)])):
@@ -151,13 +219,13 @@ def exercise(binary, home):
     revised = "La remise doit rester inférieure au total."
     corrected = "Vérifie aussi le cas où le montant est nul."
 
-    toggle_general(binary, folder, env)
     assert not log.exists() and not mutations.exists()
     set_pending(binary, folder, env, True)
     review = json.loads(pending.read_text())
     assert review["state"] == "PENDING" and not log.exists()
     note, = review["comments"]
     assert note["body"] == first["body"] and note["state"] == "PENDING"
+    body_writes = general_drafts(binary, folder, env, home, run, general, detail)
     # A different comment added in GitHub's UI belongs to the same pending review.
     unrelated = dict(note, id="PRC2", fullDatabaseId="2", body="Autre commentaire privé.")
     review["comments"].insert(0, unrelated)
@@ -175,6 +243,7 @@ def exercise(binary, home):
     private_writes = [
         ["addPullRequestReview", dict(pullRequestId="PR", commitOID=session["head"])],
         ["addPullRequestReviewThread", dict(thread, body=first["body"])],
+        *body_writes,
         ["updatePullRequestReviewComment", dict(pullRequestReviewCommentId=note["id"], body=revised)],
         ["deletePullRequestReviewComment", dict(id=note["id"])],
         ["addPullRequestReviewThread", dict(thread, body=revised)],
@@ -182,7 +251,7 @@ def exercise(binary, home):
     ]
     assert [json.loads(line) for line in mutations.read_text().splitlines()] == private_writes
     with server(binary, folder, env) as (send, read, commands):
-        assert "zed-review.submit" in commands
+        assert "zed-review.submit" in commands and "zed-review.addGeneral" in commands
         initial = read()["params"]["diagnostics"]
         draft, other = (entry["data"] for entry in initial)
         assert draft["available"] and not draft["published"] and not draft["remoteDraft"]
@@ -196,7 +265,9 @@ def exercise(binary, home):
             assert response.get("id") == request_id, response
             return {a["command"]["command"]: a["title"] for a in response["result"]}
 
-        assert "Publier sur GitHub" in actions(10)["zed-review.publish"]
+        available = actions(10)
+        assert "Publier sur GitHub" in available["zed-review.publish"]
+        assert "zed-review.addGeneral" in available
         filtered = actions(11, only=["quickfix"])
         assert "zed-review.publish" not in filtered
         assert "zed-review.togglePending" not in filtered
@@ -262,4 +333,4 @@ def exercise(binary, home):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         exercise(Path(sys.argv[1]).resolve(strict=True), Path(directory).resolve())
-    print("PASS: private GitHub review, recovery, local general draft, multiline publication, edits and stale revisions")
+    print("PASS: private GitHub threads and review body, recovery, multiline publication, edits and stale revisions")

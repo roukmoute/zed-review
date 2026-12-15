@@ -26,7 +26,7 @@ if method == "GET":
     elif endpoint in ("pulls/41/files?per_page=100&page=1", "pulls/42/files?per_page=100&page=1"):
         print(json.dumps([{"filename": "invoice.js", "patch": "@@ -3 +3,5 @@\n }\n+\n+checkout\n+amount\n+return"}]))
     else:
-        assert endpoint == "pulls/42/reviews/72"
+        assert endpoint in ("pulls/42/reviews/72", "pulls/42/reviews/99")
         print((home / "review.json").read_text())
     sys.exit()
 
@@ -45,15 +45,19 @@ if endpoint == "issues/42/comments":
 elif endpoint == "pulls/42/reviews/99/events":
     pending = home / "pending.json"
     review = json.loads(pending.read_text())
-    assert method == "POST" and review["state"] == "PENDING" and not review["body"]
+    assert method == "POST" and review["state"] == "PENDING"
+    if review["body"]:
+        assert body["body"] == review["body"] or body["body"].startswith(review["body"] + "\n\n---\n\n")
     assert set(body) <= {"body", "event"}
     state = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}
     note = dict(body, user=actor, id=99, state=state[body["event"]], pull_request_url=pull,
                 commit_id=review["commit"]["oid"])
+    (home / "review.json").write_text(json.dumps(note))
     pending.unlink()
 elif method == "PUT":
-    assert endpoint == "pulls/42/reviews/72"
+    assert endpoint in ("pulls/42/reviews/72", "pulls/42/reviews/99")
     note = dict(json.loads((home / "review.json").read_text()), **body)
+    (home / "review.json").write_text(json.dumps(note))
 else:
     assert endpoint == "pulls/42/reviews" and method == "POST"
     state = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED", "REQUEST_CHANGES": "CHANGES_REQUESTED"}
